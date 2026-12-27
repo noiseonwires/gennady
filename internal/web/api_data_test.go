@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +60,56 @@ func TestHandleGetMessages_Empty(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	body := decodeJSONBody(t, rr)
 	assert.Equal(t, float64(0), body["total"])
+}
+
+func TestHandleGetMessages_SearchText(t *testing.T) {
+	h := newTestHandler(t, newTestConfig())
+	now := time.Now()
+	for _, m := range []database.MessageInfo{
+		{MessageID: 1, ChatID: -100, UserID: 7, Text: "older: HELLO ПРИВЕТ [100%_?]*&+' suffix", Timestamp: now},
+		{MessageID: 2, ChatID: -100, UserID: 7, Text: "newer: hello Привет [100%_?]*&+' suffix", Timestamp: now},
+		{MessageID: 3, ChatID: -100, UserID: 7, Text: "hello привет [100xyZ]*&+'", Timestamp: now.Add(time.Second)},
+		{MessageID: 4, ChatID: -200, UserID: 7, Text: "hello привет [100%_?]*&+'", Timestamp: now.Add(time.Second)},
+		{MessageID: 5, ChatID: -100, UserID: 8, Text: "hello привет [100%_?]*&+'", Timestamp: now.Add(time.Second)},
+	} {
+		require.NoError(t, h.db.StoreMessageInfo(&m))
+	}
+
+	for _, tc := range []struct {
+		name        string
+		text        string
+		offset      int
+		wantTotal   int
+		wantMessage int
+	}{
+		{"first page", "hELLO привет [100%_?]*&+'", 0, 2, 2},
+		{"second page", "hELLO привет [100%_?]*&+'", 1, 2, 1},
+		{"no matches", "not present", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := url.Values{
+				"chat_id": {"-100"},
+				"user":    {"7"},
+				"text":    {tc.text},
+				"limit":   {"1"},
+				"offset":  {strconv.Itoa(tc.offset)},
+			}
+			rr := get(t, h, h.handleGetMessages, "/api/messages?"+params.Encode())
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			var body struct {
+				Messages []uiMessage `json:"messages"`
+				Total    int         `json:"total"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+			assert.Equal(t, tc.wantTotal, body.Total)
+			if tc.wantMessage == 0 {
+				assert.Empty(t, body.Messages)
+			} else {
+				require.Len(t, body.Messages, 1)
+				assert.Equal(t, tc.wantMessage, body.Messages[0].MessageID)
+			}
+		})
+	}
 }
 
 func TestHandleGetMessages_SingleByIDNotFound(t *testing.T) {

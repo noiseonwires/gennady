@@ -221,7 +221,7 @@ func (b *Bot) WebDeleteMessage(userID, chatID int64, messageID int, adminID int6
 		return err
 	}
 
-	if err := b.tg.DeleteMessage(chatID, messageID); err != nil {
+	if err := b.deleteMessage(chatID, messageID); err != nil {
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "message to delete not found") {
 			// Already gone from Telegram - still clean up local state.

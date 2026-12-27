@@ -1131,7 +1131,7 @@ func (b *Bot) handleDeleteAction(query *tgbotapi.CallbackQuery, parts []string) 
 		username = b.getUserDisplayName(userID)
 	}
 	// Delete the message immediately
-	err = b.tg.DeleteMessage(chatID, messageID)
+	err = b.deleteMessage(chatID, messageID)
 	if err != nil {
 		log.Printf("Error deleting message: %v", err)
 
@@ -1145,10 +1145,10 @@ func (b *Bot) handleDeleteAction(query *tgbotapi.CallbackQuery, parts []string) 
 			b.sendToAdminChat(i18n.Tf("delete.error_generic", messageID, b.getChatLabel(chatID), err))
 		}
 
-		// Still remove from deletion queue even if deletion failed
-		err = b.db.RemoveMessageFromDeletion(messageID, chatID)
-		if err != nil {
-			log.Printf("Error removing message from deletion queue: %v", err)
+		if messageAlreadyDeleted(err) {
+			if queueErr := b.db.RemoveMessageFromDeletion(messageID, chatID); queueErr != nil {
+				log.Printf("Error removing message from deletion queue: %v", queueErr)
+			}
 		}
 
 		// Update the callback query to show completion
@@ -1318,7 +1318,7 @@ func (b *Bot) handleRestoreAction(query *tgbotapi.CallbackQuery, parts []string)
 // (e.g. a creative reply), which is the bug this targeted lookup avoids.
 func (b *Bot) deleteBotWarningReply(chatID int64, userID int64, messageID int, warningMessageID int) {
 	if warningMessageID > 0 {
-		if delErr := b.tg.DeleteMessage(chatID, warningMessageID); delErr != nil {
+		if delErr := b.deleteMessage(chatID, warningMessageID); delErr != nil {
 			log.Printf("cancel-warn: failed to delete warning message %d: %v", warningMessageID, delErr)
 		} else {
 			log.Printf("cancel-warn: deleted warning message %d for offending message %d", warningMessageID, messageID)
@@ -1331,7 +1331,7 @@ func (b *Bot) deleteBotWarningReply(chatID int64, userID int64, messageID int, w
 	// recent reply to the offending message.
 	botUserID := b.botSelf.ID
 	if replyMsg, findErr := b.db.FindBotReplyMessage(botUserID, messageID, chatID); findErr == nil && replyMsg != nil {
-		if delErr := b.tg.DeleteMessage(chatID, replyMsg.MessageID); delErr != nil {
+		if delErr := b.deleteMessage(chatID, replyMsg.MessageID); delErr != nil {
 			log.Printf("cancel-warn: failed to delete bot warning reply %d: %v", replyMsg.MessageID, delErr)
 		} else {
 			log.Printf("cancel-warn: deleted bot warning reply %d for message %d", replyMsg.MessageID, messageID)

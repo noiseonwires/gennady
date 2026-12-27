@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 )
 
@@ -62,7 +64,47 @@ func (c *Config) Validate() error {
 	if err := c.validateNightMode(); err != nil {
 		errs = append(errs, err)
 	}
+	for i, rule := range c.AI.LinkSummaries.URLRewriteRules {
+		if IsDisabledLinkRewriteRule(rule) {
+			continue
+		}
+		if _, _, err := ParseLinkRewriteRule(rule); err != nil {
+			errs = append(errs, fmt.Errorf("ai.link_summaries.url_rewrite_rules[%d]: %w", i, err))
+		}
+	}
+	for i, origin := range c.AI.LinkSummaries.PrivateRewriteOrigins {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Hostname() == "" || u.User != nil || origin != u.Scheme+"://"+u.Host {
+			errs = append(errs, fmt.Errorf("ai.link_summaries.private_rewrite_origins[%d]: expected an HTTP(S) origin (scheme and host with optional port, no trailing slash)", i))
+		}
+	}
+	if hours := c.MessageDeletion.ChatDeletionRetentionHours; hours > 40 {
+		log.Printf("WARNING: message_deletion.chat_deletion_retention_hours is %dh (over 40h). Telegram only allows bots to delete messages within 48 hours; the cleanup interval or scheduler delays may cause messages to miss that deadline.", hours)
+	}
 	return errors.Join(errs...)
+}
+
+// IsDisabledLinkRewriteRule reports whether a rule is commented out with "#".
+func IsDisabledLinkRewriteRule(rule string) bool {
+	return strings.HasPrefix(strings.TrimSpace(rule), "#")
+}
+
+// ParseLinkRewriteRule parses a configured "regex => replacement" rule.
+func ParseLinkRewriteRule(rule string) (*regexp.Regexp, string, error) {
+	if strings.ContainsAny(rule, "\r\n") {
+		return nil, "", errors.New("each rewrite rule must be on one line")
+	}
+	pattern, replacement, ok := strings.Cut(rule, " => ")
+	pattern, replacement = strings.TrimSpace(pattern), strings.TrimSpace(replacement)
+	if !ok || pattern == "" || replacement == "" {
+		return nil, "", errors.New("expected a non-empty regex and replacement separated by ' => '")
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid rewrite regex: %w", err)
+	}
+	return re, replacement, nil
 }
 
 // validateBackup checks that an enabled backup task has a usable destination.

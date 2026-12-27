@@ -3,17 +3,66 @@
 package bot
 
 import (
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"gennadium/internal/config"
 	"gennadium/internal/telegram"
+	"gennadium/internal/telegram/tgadapter"
 
 	tgbotapi "gennadium/internal/telegram"
+	"github.com/go-telegram/bot/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHandleMessage_RichMessageStoredAndEdited(t *testing.T) {
+	b, _ := newMockBot(t)
+	b.config.Moderation.ChatIDs = config.ChatIDList{IDs: []int64{-100}}
+	var update models.Update
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"update_id": 100,
+		"message": {
+			"message_id": 42, "date": 1790000000,
+			"chat": {"id": -100, "type": "supergroup"},
+			"from": {"id": 7, "first_name": "Alice"},
+			"rich_message": {"blocks": [
+				{"type": "paragraph", "text": {"type": "marked", "text": "Rich message"}},
+				{"type": "expandable_blockquote", "blocks": [
+					{"type": "paragraph", "text": {"type": "url", "text": "link", "url": "https://example.com"}}
+				]}
+			]}
+		}
+	}`), &update))
+
+	b.handleMessage(tgadapter.ToUpdate(&update).Message, false)
+
+	stored, err := b.db.GetMessageInfo(42, -100)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, "Rich message\nlink (https://example.com)", stored.Text)
+	assert.Equal(t, int64(7), stored.UserID)
+	assert.Equal(t, int64(1790000000), stored.Timestamp.Unix())
+
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"update_id": 101,
+		"edited_message": {
+			"message_id": 42, "date": 1790000000, "edit_date": 1790000100,
+			"chat": {"id": -100, "type": "supergroup"},
+			"from": {"id": 7, "first_name": "Alice"},
+			"rich_message": {"blocks": [{"type": "paragraph", "text": "Updated rich message"}]}
+		}
+	}`), &update))
+	b.handleMessage(tgadapter.ToUpdate(&update).EditedMessage, true)
+
+	edited, err := b.db.GetMessageInfo(42, -100)
+	require.NoError(t, err)
+	require.NotNil(t, edited)
+	assert.Equal(t, "Updated rich message", edited.Text)
+	assert.Equal(t, stored.Timestamp, edited.Timestamp)
+}
 
 func TestHandleMessage_BotOwnMessageStored(t *testing.T) {
 	b, _ := newMockBot(t)

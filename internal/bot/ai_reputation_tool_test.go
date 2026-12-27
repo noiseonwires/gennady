@@ -186,7 +186,7 @@ func TestCreativeReputationTool_FunctionLoop(t *testing.T) {
 			if test.storedTopic {
 				messageID = 1
 			}
-			reply, err := b.generateCreativeReplyWithQuote("How is Alice's reputation?", "", messageID, 7, -100, nil)
+			reply, err := b.generateCreativeReplyWithQuote("How is Alice's reputation?", "", messageID, 7, -100, nil, 0)
 			require.NoError(t, err)
 			assert.Equal(t, "Reputation-aware reply.", reply)
 			assert.Equal(t, 2, requests)
@@ -205,7 +205,7 @@ func TestCreativeReputationTool_UnsupportedProviderFallsBack(t *testing.T) {
 	})
 	creativeConfig(b)
 	b.config.AI.CreativeReplies.ReputationToolEnabled = true
-	reply, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil)
+	reply, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "ordinary reply", reply)
 	assert.Equal(t, 2, rt.count())
@@ -224,7 +224,7 @@ func TestCreativeReputationTool_ContentFilterDoesNotFallback(t *testing.T) {
 			})
 			creativeConfig(b)
 			b.config.AI.CreativeReplies.ReputationToolEnabled = true
-			_, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil)
+			_, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil, 0)
 			var contentFilterErr *ContentFilterError
 			require.ErrorAs(t, err, &contentFilterErr)
 			assert.Equal(t, 1, rt.count())

@@ -31,6 +31,7 @@ const (
 type messageToolScope struct {
 	ChatID        int64
 	TopicID       int
+	ThreadRootID  int
 	TopicOnly     bool
 	TopicResolved bool
 	MaxLimit      int
@@ -97,6 +98,7 @@ type messageToolOutput struct {
 	Scope      string              `json:"scope"`
 	ChatID     int64               `json:"chat_id"`
 	TopicID    *int                `json:"topic_id,omitempty"`
+	ThreadID   *int                `json:"thread_id,omitempty"`
 	Offset     int                 `json:"offset"`
 	Limit      int                 `json:"limit"`
 	Total      int                 `json:"total"`
@@ -106,14 +108,16 @@ type messageToolOutput struct {
 }
 
 type messageToolRecord struct {
-	MessageID     int       `json:"message_id"`
-	TopicID       int       `json:"topic_id"`
-	UserID        int64     `json:"user_id"`
-	Username      string    `json:"username,omitempty"`
-	Text          string    `json:"text"`
-	Timestamp     time.Time `json:"timestamp"`
-	Truncated     bool      `json:"truncated,omitempty"`
-	OriginalChars int       `json:"original_chars,omitempty"`
+	MessageID        int       `json:"message_id"`
+	TopicID          int       `json:"topic_id"`
+	UserID           int64     `json:"user_id"`
+	Username         string    `json:"username,omitempty"`
+	Text             string    `json:"text"`
+	ModerationAction string    `json:"moderation_action,omitempty"`
+	ModerationReason string    `json:"moderation_reason,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
+	Truncated        bool      `json:"truncated,omitempty"`
+	OriginalChars    int       `json:"original_chars,omitempty"`
 }
 
 func configuredMessageToolsMaxLimit(value int) int {
@@ -126,9 +130,13 @@ func configuredMessageToolsMaxLimit(value int) int {
 	return value
 }
 
-func messageHistoryTools(maxLimit int, topicOnly bool) []responsesFunctionTool {
+func messageHistoryTools(maxLimit int, topicOnly, threadOnly bool) []responsesFunctionTool {
 	searchScope := "the current chat, across its topics"
-	if topicOnly {
+	listScope := "the current chat topic"
+	if threadOnly {
+		searchScope = "the current discussion thread"
+		listScope = searchScope
+	} else if topicOnly {
 		searchScope = "the current chat topic"
 	}
 	pageProperties := map[string]any{
@@ -161,7 +169,7 @@ func messageHistoryTools(maxLimit int, topicOnly bool) []responsesFunctionTool {
 		},
 		{
 			Type: "function", Name: "list_messages_in_current_topic", Strict: true,
-			Description: "List recent messages only from the current chat topic. Results are newest first.",
+			Description: fmt.Sprintf("List recent messages from %s. Results are newest first.", listScope),
 			Parameters:  parameters(map[string]any{}),
 		},
 		{
@@ -182,11 +190,16 @@ func messageHistoryTools(maxLimit int, topicOnly bool) []responsesFunctionTool {
 	}
 }
 
-func (b *Bot) creativeMessageToolScope(messageID int, chatID int64) messageToolScope {
+func (b *Bot) creativeMessageToolScope(messageID int, chatID int64, threadRootID int) messageToolScope {
 	scope := messageToolScope{
 		ChatID:    chatID,
 		TopicOnly: b.config.AI.CreativeReplies.IsContextOnlyCurrentTopic(),
 		MaxLimit:  configuredMessageToolsMaxLimit(b.config.AI.CreativeReplies.MessageToolsMaxLimit),
+	}
+	if scope.TopicOnly && threadRootID != 0 {
+		scope.ThreadRootID = threadRootID
+		scope.TopicResolved = true
+		return scope
 	}
 	if message, err := b.db.GetMessageInfo(messageID, chatID); err == nil && message != nil {
 		scope.TopicID = message.MessageThreadID
@@ -231,7 +244,12 @@ func (b *Bot) executeMessageHistoryTool(name, rawArguments string, scope message
 	options := database.AIMessageSearchOptions{ChatID: scope.ChatID, Limit: limit, Offset: offset}
 	outputScope := "current_chat"
 	var topicID *int
-	if scope.TopicOnly {
+	var threadID *int
+	if scope.ThreadRootID != 0 {
+		options.ThreadRootID = &scope.ThreadRootID
+		threadID = &scope.ThreadRootID
+		outputScope = "current_thread"
+	} else if scope.TopicOnly {
 		options.TopicID = &scope.TopicID
 		topicID = &scope.TopicID
 		outputScope = "current_topic"
@@ -249,9 +267,11 @@ func (b *Bot) executeMessageHistoryTool(name, rawArguments string, scope message
 			options.UserName = user
 		}
 	case "list_messages_in_current_topic":
-		options.TopicID = &scope.TopicID
-		topicID = &scope.TopicID
-		outputScope = "current_topic"
+		if threadID == nil {
+			options.TopicID = &scope.TopicID
+			topicID = &scope.TopicID
+			outputScope = "current_topic"
+		}
 	case "find_messages_containing_text":
 		if strings.TrimSpace(arguments.Query) == "" {
 			return marshalMessageToolError("invalid_arguments", "query is required")
@@ -280,15 +300,17 @@ func (b *Bot) executeMessageHistoryTool(name, rawArguments string, scope message
 		return marshalMessageToolError("query_failed", err.Error())
 	}
 	output := messageToolOutput{
-		Scope: outputScope, ChatID: scope.ChatID, TopicID: topicID,
+		Scope: outputScope, ChatID: scope.ChatID, TopicID: topicID, ThreadID: threadID,
 		Offset: offset, Limit: limit, Total: total,
 		Messages: make([]messageToolRecord, 0, len(messages)),
 	}
 	for _, message := range messages {
 		text, truncated, originalChars := truncateMessageToolText(message.Text)
+		reason, _, _ := truncateMessageToolText(message.ModerationReason)
 		output.Messages = append(output.Messages, messageToolRecord{
 			MessageID: message.MessageID, TopicID: message.MessageThreadID,
 			UserID: message.UserID, Username: message.Username, Text: text,
+			ModerationAction: message.ActionType, ModerationReason: reason,
 			Timestamp: message.Timestamp, Truncated: truncated, OriginalChars: originalChars,
 		})
 		if encoded, marshalErr := json.Marshal(output); marshalErr == nil && len(encoded) > messageToolOutputMaxBytes {
@@ -296,7 +318,7 @@ func (b *Bot) executeMessageHistoryTool(name, rawArguments string, scope message
 			break
 		}
 	}
-	if next := offset + len(messages); next < total {
+	if next := offset + len(output.Messages); len(output.Messages) > 0 && next < total {
 		output.HasMore = true
 		output.NextOffset = &next
 	}
@@ -389,7 +411,7 @@ func (b *Bot) callResponsesWithMessageTools(service, prompt, systemPrompt string
 	}
 	var tools []responsesFunctionTool
 	if b.config.AI.CreativeReplies.MessageToolsEnabled && (!scope.TopicOnly || scope.TopicResolved) {
-		tools = messageHistoryTools(scope.MaxLimit, scope.TopicOnly)
+		tools = messageHistoryTools(scope.MaxLimit, scope.TopicOnly, scope.ThreadRootID != 0)
 	}
 	if b.config.AI.CreativeReplies.ReputationToolEnabled {
 		tools = append(tools, reputationLookupTool())

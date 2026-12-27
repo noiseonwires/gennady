@@ -82,7 +82,7 @@ func (b *Bot) promptDeleteUserMessages(message *tgbotapi.Message, notice string,
 // are left intact (mirroring the single-message delete action); only the
 // pending-deletion queue entry is cleared. Each successfully deleted message is
 // logged as a "delete" action so the purge leaves an audit trail and the
-// removed messages can be marked as deleted in later creative-reply context. It
+// removed messages are excluded from later creative-reply context. It
 // returns the number of messages successfully deleted from Telegram.
 func (b *Bot) deleteUserMessagesSince(userID, chatID int64, since time.Time, adminID int64, adminName string) int {
 	ids, err := b.db.GetUserMessageIDsSince(userID, chatID, since)
@@ -93,7 +93,7 @@ func (b *Bot) deleteUserMessagesSince(userID, chatID int64, since time.Time, adm
 
 	// Reused per-message so the bulk purge leaves the same per-message "delete"
 	// audit trail as single deletes; this is what later marks purged messages as
-	// deleted in creative-reply context.
+	// deleted for moderation history.
 	actionCtx := &webModContext{
 		userID:    userID,
 		chatID:    chatID,
@@ -104,15 +104,18 @@ func (b *Bot) deleteUserMessagesSince(userID, chatID int64, since time.Time, adm
 
 	deleted := 0
 	for _, messageID := range ids {
-		if err := b.tg.DeleteMessage(chatID, messageID); err != nil {
+		err := b.deleteMessage(chatID, messageID)
+		if err != nil {
 			log.Printf("delmsg: failed to delete message %d in chat %d: %v", messageID, chatID, err)
 		} else {
 			deleted++
 			actionCtx.messageID = messageID
 			b.logAction(actionCtx, "delete", i18n.T("delmsg.action_reason"), 0)
 		}
-		if err := b.db.RemoveMessageFromDeletion(messageID, chatID); err != nil {
-			log.Printf("delmsg: failed to remove message %d from deletion queue: %v", messageID, chatID)
+		if err == nil || messageAlreadyDeleted(err) {
+			if queueErr := b.db.RemoveMessageFromDeletion(messageID, chatID); queueErr != nil {
+				log.Printf("delmsg: failed to remove message %d in chat %d from deletion queue: %v", messageID, chatID, queueErr)
+			}
 		}
 		time.Sleep(messagePurgeDeleteDelay)
 	}

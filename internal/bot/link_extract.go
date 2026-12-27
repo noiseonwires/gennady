@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +19,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"gennadium/internal/config"
 )
 
 // ExtractorAPIResponse represents the response from ExtractorAPI.
@@ -146,8 +149,223 @@ func (b *Bot) fetchTelegramPostContent(channelUsername, messageID string) (strin
 	return messageText, nil
 }
 
-// fetchAndExtractLinkContent fetches a URL and extracts its main content.
+func rewriteLinkURL(original string, rules []string) (string, error) {
+	for i, rule := range rules {
+		if config.IsDisabledLinkRewriteRule(rule) {
+			continue
+		}
+		pattern, replacement, err := config.ParseLinkRewriteRule(rule)
+		if err != nil {
+			return "", fmt.Errorf("link rewrite rule %d: %w", i+1, err)
+		}
+		if pattern.MatchString(original) {
+			return pattern.ReplaceAllString(original, replacement), nil
+		}
+	}
+	return original, nil
+}
+
+func linkMetadataKind(targetURL string) string {
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return ""
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "api.fxtwitter.com":
+		return "FxTwitter"
+	case "www.youtube.com":
+		if u.Path == "/oembed" {
+			return "YouTube oEmbed"
+		}
+	}
+	return ""
+}
+
+const youtubeMetadataPrefix = "YouTube video metadata only (video content and transcript unavailable)"
+
+func (b *Bot) fetchLinkMetadata(targetURL, kind string) (content, title, language string, err error) {
+	// The injected transport handles known provider hosts without DNS in tests.
+	if b.httpTransport == nil {
+		targetURL, err = b.validateLinkTargetURL(targetURL)
+		if err != nil {
+			return "", "", "", fmt.Errorf("%s URL: %w", kind, err)
+		}
+	}
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", "", "", fmt.Errorf("%s request: %w", kind, err)
+	}
+	req.Header.Set("Accept", "application/json")
+	client := b.createHTTPClient()
+	client.Timeout = 10 * time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", "", fmt.Errorf("%s request failed: %w", kind, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("%s returned HTTP %d", kind, resp.StatusCode)
+	}
+	body, err := b.readLinkBody(resp)
+	if err != nil {
+		return "", "", "", fmt.Errorf("%s: %w", kind, err)
+	}
+	switch kind {
+	case "FxTwitter":
+		return parseFxTwitterPost(body)
+	case "YouTube oEmbed":
+		var video struct {
+			Title      string `json:"title"`
+			AuthorName string `json:"author_name"`
+			AuthorURL  string `json:"author_url"`
+		}
+		if err := json.Unmarshal(body, &video); err != nil {
+			return "", "", "", fmt.Errorf("invalid YouTube oEmbed response: %w", err)
+		}
+		if video.Title = strings.TrimSpace(video.Title); video.Title == "" {
+			return "", "", "", fmt.Errorf("YouTube oEmbed response has no video title")
+		}
+		fields := []string{youtubeMetadataPrefix, "Title: " + video.Title}
+		if video.AuthorName != "" {
+			fields = append(fields, "Channel: "+video.AuthorName)
+		}
+		if video.AuthorURL != "" {
+			fields = append(fields, "Channel URL: "+video.AuthorURL)
+		}
+		return strings.Join(fields, "\n"), video.Title, "", nil
+	default:
+		return "", "", "", fmt.Errorf("unsupported link metadata format %q", kind)
+	}
+}
+
+type fxTwitterPost struct {
+	Text             string `json:"text"`
+	Lang             string `json:"lang"`
+	CreatedAt        string `json:"created_at"`
+	CreatedTimestamp int64  `json:"created_timestamp"`
+	Author           struct {
+		Name       string `json:"name"`
+		ScreenName string `json:"screen_name"`
+	} `json:"author"`
+	Likes    *int `json:"likes"`
+	Retweets *int `json:"retweets"`
+	Reposts  *int `json:"reposts"`
+	Replies  *int `json:"replies"`
+	Media    struct {
+		All []struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		} `json:"all"`
+	} `json:"media"`
+	Quote *fxTwitterPost `json:"quote"`
+}
+
+func (p *fxTwitterPost) format() string {
+	var parts []string
+	if text := strings.TrimSpace(p.Text); text != "" {
+		parts = append(parts, text)
+	}
+	if p.Author.Name != "" || p.Author.ScreenName != "" {
+		author := p.Author.Name
+		if p.Author.ScreenName != "" {
+			author = strings.TrimSpace(author + " @" + p.Author.ScreenName)
+		}
+		parts = append(parts, "Author: "+author)
+	}
+	if p.CreatedAt != "" {
+		parts = append(parts, "Posted: "+p.CreatedAt)
+	} else if p.CreatedTimestamp > 0 {
+		parts = append(parts, "Posted: "+time.Unix(p.CreatedTimestamp, 0).UTC().Format(time.RFC3339))
+	}
+	reposts := p.Reposts
+	if reposts == nil {
+		reposts = p.Retweets
+	}
+	for _, stat := range []struct {
+		label string
+		value *int
+	}{{"Likes", p.Likes}, {"Reposts", reposts}, {"Replies", p.Replies}} {
+		if stat.value != nil {
+			parts = append(parts, fmt.Sprintf("%s: %d", stat.label, *stat.value))
+		}
+	}
+	for _, media := range p.Media.All {
+		if media.URL != "" {
+			parts = append(parts, fmt.Sprintf("Media (%s): %s", media.Type, media.URL))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func parseFxTwitterPost(body []byte) (content, title, language string, err error) {
+	var response struct {
+		Code    int            `json:"code"`
+		Message string         `json:"message"`
+		Tweet   *fxTwitterPost `json:"tweet"`
+		Status  *fxTwitterPost `json:"status"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return "", "", "", fmt.Errorf("invalid FxTwitter response: %w", err)
+	}
+	post := response.Status
+	if post == nil {
+		post = response.Tweet
+	}
+	if response.Code != http.StatusOK || post == nil {
+		return "", "", "", fmt.Errorf("FxTwitter returned no post (code %d: %s)", response.Code, response.Message)
+	}
+	if strings.TrimSpace(post.Text) == "" && len(post.Media.All) == 0 && post.Quote == nil {
+		return "", "", "", fmt.Errorf("FxTwitter post has no text, media, or quote")
+	}
+	content = post.format()
+	if post.Quote != nil {
+		if quote := post.Quote.format(); quote != "" {
+			content = strings.TrimSpace(content + "\n\nQuoted post:\n" + quote)
+		}
+	}
+	if content == "" {
+		return "", "", "", fmt.Errorf("FxTwitter post has no extractable content")
+	}
+	title = "X post"
+	if post.Author.ScreenName != "" {
+		title += " by @" + post.Author.ScreenName
+	}
+	return content, title, post.Lang, nil
+}
+
+// fetchAndExtractLinkContent fetches a URL and extracts its main content. When
+// a rewrite rule matches, the rewritten URL is tried first and the original URL
+// is used as a fallback.
 func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, title string, language string, err error) {
+	fetchURL, err := rewriteLinkURL(targetURL, b.config.AI.LinkSummaries.URLRewriteRules)
+	if err != nil {
+		return "", "", "", err
+	}
+	cookies := b.config.AI.LinkSummaries.Cookies
+	if fetchURL == targetURL {
+		return b.extractLinkContent(targetURL, cookies)
+	}
+	if kind := linkMetadataKind(fetchURL); kind != "" {
+		content, title, language, err = b.fetchLinkMetadata(fetchURL, kind)
+	} else if privateURL := b.allowedPrivateRewriteURL(fetchURL); privateURL != nil {
+		content, title, err = b.fetchPrivateRewrite(privateURL)
+	} else {
+		// Configured cookies belong to the original site, not the rewrite target.
+		content, title, language, err = b.extractLinkContent(fetchURL, "")
+	}
+	if err == nil {
+		return content, title, language, nil
+	}
+	log.Printf("Rewritten link %s failed: %v; trying original %s", fetchURL, err, targetURL)
+	content, title, language, originalErr := b.extractLinkContent(targetURL, cookies)
+	if originalErr != nil {
+		return "", "", "", errors.Join(err, originalErr)
+	}
+	return content, title, language, nil
+}
+
+func (b *Bot) extractLinkContent(targetURL, cookies string) (content string, title string, language string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", "", err
@@ -172,7 +390,7 @@ func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, titl
 	}
 
 	if b.config.AI.LinkSummaries.DiffbotAPIKey != "" {
-		c, t, l, e := b.fetchWithDiffbot(targetURL)
+		c, t, l, e := b.fetchWithDiffbot(targetURL, cookies)
 		if e != nil {
 			log.Printf("Diffbot failed for %s: %v", targetURL, e)
 		} else if tryAccept(c, t, l, "Diffbot") {
@@ -181,7 +399,7 @@ func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, titl
 	}
 
 	if b.config.AI.LinkSummaries.ExtractorAPIKey != "" {
-		c, t, e := b.fetchWithExtractorAPI(targetURL)
+		c, t, e := b.fetchWithExtractorAPI(targetURL, cookies)
 		if e != nil {
 			log.Printf("ExtractorAPI failed for %s: %v", targetURL, e)
 		} else if tryAccept(c, t, "", "ExtractorAPI") {
@@ -190,7 +408,7 @@ func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, titl
 	}
 
 	if b.config.AI.LinkSummaries.CloudflareAccountID != "" && b.config.AI.LinkSummaries.CloudflareAPIToken != "" {
-		cfContent, cfTitle, cfErr := b.fetchWithCloudflare(targetURL)
+		cfContent, cfTitle, cfErr := b.fetchWithCloudflare(targetURL, cookies)
 		if cfErr == nil && len(cfContent) > 0 {
 			log.Printf("Cloudflare Browser Rendering succeeded for %s (%d chars)", targetURL, len(cfContent))
 			if tryAccept(cfContent, cfTitle, "", "Cloudflare Browser Rendering") {
@@ -203,7 +421,7 @@ func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, titl
 	}
 
 	log.Printf("Trying manual HTML extraction for %s", targetURL)
-	manualContent, manualTitle, manualErr := b.fetchWithManualExtraction(targetURL)
+	manualContent, manualTitle, manualErr := b.fetchWithManualExtraction(targetURL, cookies)
 	if manualErr == nil && len(manualContent) > 0 {
 		log.Printf("Manual extraction succeeded for %s (%d chars)", targetURL, len(manualContent))
 		return manualContent, manualTitle, "", nil
@@ -221,7 +439,7 @@ func (b *Bot) fetchAndExtractLinkContent(targetURL string) (content string, titl
 }
 
 // fetchWithExtractorAPI fetches content using ExtractorAPI.
-func (b *Bot) fetchWithExtractorAPI(targetURL string) (content string, title string, err error) {
+func (b *Bot) fetchWithExtractorAPI(targetURL, cookies string) (content string, title string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", err
@@ -238,8 +456,8 @@ func (b *Bot) fetchWithExtractorAPI(targetURL string) (content string, title str
 		if rerr != nil {
 			return nil, nil, fmt.Errorf("failed to create ExtractorAPI request: %w", rerr)
 		}
-		if b.config.AI.LinkSummaries.Cookies != "" {
-			req.Header.Set("Cookie", b.config.AI.LinkSummaries.Cookies)
+		if cookies != "" {
+			req.Header.Set("Cookie", cookies)
 		}
 		return req, nil, nil
 	})
@@ -274,7 +492,7 @@ func (b *Bot) fetchWithExtractorAPI(targetURL string) (content string, title str
 }
 
 // fetchWithDiffbot fetches content using Diffbot Analyze API.
-func (b *Bot) fetchWithDiffbot(targetURL string) (content string, title string, language string, err error) {
+func (b *Bot) fetchWithDiffbot(targetURL, cookies string) (content string, title string, language string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", "", err
@@ -283,8 +501,8 @@ func (b *Bot) fetchWithDiffbot(targetURL string) (content string, title string, 
 
 	apiURL := fmt.Sprintf("https://api.diffbot.com/v3/analyze?token=%s&url=%s",
 		b.config.AI.LinkSummaries.DiffbotAPIKey, url.QueryEscape(targetURL))
-	if b.config.AI.LinkSummaries.Cookies != "" {
-		apiURL += "&cookies=" + url.QueryEscape(b.config.AI.LinkSummaries.Cookies)
+	if cookies != "" {
+		apiURL += "&cookies=" + url.QueryEscape(cookies)
 	}
 
 	log.Printf("Fetching content via Diffbot for: %s", targetURL)
@@ -366,7 +584,7 @@ type CloudflareMarkdownResponse struct {
 }
 
 // fetchWithCloudflare fetches content using Cloudflare Browser Rendering /markdown endpoint.
-func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title string, err error) {
+func (b *Bot) fetchWithCloudflare(targetURL, cookies string) (content string, title string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", err
@@ -386,9 +604,9 @@ func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title strin
 	}
 
 	// Pass cookies to Cloudflare Browser Rendering so consent walls are bypassed
-	if b.config.AI.LinkSummaries.Cookies != "" {
+	if cookies != "" {
 		var cfCookies []map[string]string
-		for _, c := range strings.Split(b.config.AI.LinkSummaries.Cookies, ";") {
+		for _, c := range strings.Split(cookies, ";") {
 			c = strings.TrimSpace(c)
 			if c == "" {
 				continue
@@ -447,7 +665,7 @@ func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title strin
 
 	if !cfResp.Success || cfResp.Result == "" {
 		log.Printf("Cloudflare /markdown returned empty result for %s, trying /content for JSON-LD", targetURL)
-		return b.fetchWithCloudflareContent(targetURL)
+		return b.fetchWithCloudflareContent(targetURL, cookies)
 	}
 
 	content = cfResp.Result
@@ -455,7 +673,7 @@ func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title strin
 	// Detect consent/cookie wall in rendered content
 	if b.isConsentPage(content) {
 		log.Printf("Cloudflare /markdown returned consent page for %s, trying /content for JSON-LD", targetURL)
-		return b.fetchWithCloudflareContent(targetURL)
+		return b.fetchWithCloudflareContent(targetURL, cookies)
 	}
 
 	// Extract title from first markdown heading
@@ -468,7 +686,7 @@ func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title strin
 	// If markdown content is too short, try /content endpoint for JSON-LD extraction
 	if len(content) < 200 {
 		log.Printf("Cloudflare /markdown returned short content (%d chars) for %s, trying /content for JSON-LD", len(content), targetURL)
-		c, t, e := b.fetchWithCloudflareContent(targetURL)
+		c, t, e := b.fetchWithCloudflareContent(targetURL, cookies)
 		if e == nil && len(c) > len(content) {
 			return c, t, nil
 		}
@@ -480,7 +698,7 @@ func (b *Bot) fetchWithCloudflare(targetURL string) (content string, title strin
 }
 
 // fetchWithCloudflareContent fetches rendered HTML via Cloudflare /content endpoint and extracts JSON-LD + meta tags.
-func (b *Bot) fetchWithCloudflareContent(targetURL string) (content string, title string, err error) {
+func (b *Bot) fetchWithCloudflareContent(targetURL, cookies string) (content string, title string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", err
@@ -499,9 +717,9 @@ func (b *Bot) fetchWithCloudflareContent(targetURL string) (content string, titl
 		},
 	}
 
-	if b.config.AI.LinkSummaries.Cookies != "" {
+	if cookies != "" {
 		var cfCookies []map[string]string
-		for _, c := range strings.Split(b.config.AI.LinkSummaries.Cookies, ";") {
+		for _, c := range strings.Split(cookies, ";") {
 			c = strings.TrimSpace(c)
 			if c == "" {
 				continue
@@ -569,13 +787,15 @@ func (b *Bot) fetchWithCloudflareContent(targetURL string) (content string, titl
 }
 
 // fetchWithManualExtraction fetches a URL and extracts content by parsing HTML directly.
-func (b *Bot) fetchWithManualExtraction(targetURL string) (content string, title string, err error) {
+func (b *Bot) fetchWithManualExtraction(targetURL, cookies string) (content string, title string, err error) {
 	targetURL, err = b.validateLinkTargetURL(targetURL)
 	if err != nil {
 		return "", "", err
 	}
-	client := b.createHTTPClient()
+	return b.fetchLinkHTML(targetURL, cookies, b.createHTTPClient())
+}
 
+func (b *Bot) fetchLinkHTML(targetURL, cookies string, client *http.Client) (content string, title string, err error) {
 	req, err := http.NewRequest("GET", targetURL, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create request: %w", err)
@@ -586,8 +806,8 @@ func (b *Bot) fetchWithManualExtraction(targetURL string) (content string, title
 	req.Header.Set("Sec-Fetch-Dest", "document")
 	req.Header.Set("Sec-Fetch-Mode", "navigate")
 	req.Header.Set("Sec-Fetch-Site", "none")
-	if b.config.AI.LinkSummaries.Cookies != "" {
-		req.Header.Set("Cookie", b.config.AI.LinkSummaries.Cookies)
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
 	}
 
 	resp, err := client.Do(req)
@@ -614,24 +834,89 @@ func (b *Bot) fetchWithManualExtraction(targetURL string) (content string, title
 		return "", "", fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
+	body, err := b.readLinkBody(resp)
+	if err != nil {
+		return "", "", err
+	}
+
+	return b.extractHTMLLinkContent(string(body))
+}
+
+func (b *Bot) allowedPrivateRewriteURL(rawURL string) *url.URL {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil
+	}
+	for _, origin := range b.config.AI.LinkSummaries.PrivateRewriteOrigins {
+		if origin == u.Scheme+"://"+u.Host {
+			return u
+		}
+	}
+	return nil
+}
+
+func (b *Bot) fetchPrivateRewrite(u *url.URL) (content, title string, err error) {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("resolving private rewrite host: %w", err)
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("private rewrite host %q did not resolve to an address", host)
+			}
+			for _, addr := range addrs {
+				if !addr.IP.IsPrivate() && !addr.IP.IsLoopback() {
+					return nil, fmt.Errorf("private rewrite host %q resolved to a non-private or non-loopback address", host)
+				}
+			}
+			dialer := &net.Dialer{}
+			var dialErrs []error
+			for _, addr := range addrs {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				dialErrs = append(dialErrs, err)
+			}
+			return nil, errors.Join(dialErrs...)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return b.fetchLinkHTML(u.String(), "", client)
+}
+
+func (b *Bot) readLinkBody(resp *http.Response) ([]byte, error) {
 	maxSize := int64(1 * 1024 * 1024) // default 1 MB
 	if b.config.AI.LinkSummaries.MaxDownloadSizeBytes > 0 {
 		maxSize = int64(b.config.AI.LinkSummaries.MaxDownloadSizeBytes)
 	}
 	if resp.ContentLength > 0 && resp.ContentLength > maxSize {
-		return "", "", fmt.Errorf("response too large: %d bytes (limit %d)", resp.ContentLength, maxSize)
+		return nil, fmt.Errorf("response too large: %d bytes (limit %d)", resp.ContentLength, maxSize)
 	}
 	limitedReader := io.LimitReader(resp.Body, maxSize+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read response: %w", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 	if int64(len(body)) > maxSize {
-		return "", "", fmt.Errorf("response too large: exceeded %d bytes limit", maxSize)
+		return nil, fmt.Errorf("response too large: exceeded %d bytes limit", maxSize)
 	}
+	return body, nil
+}
 
-	htmlContent := string(body)
-
+func (b *Bot) extractHTMLLinkContent(htmlContent string) (content, title string, err error) {
 	titleRegex := regexp.MustCompile(`(?i)<title[^>]*>(.*?)</title>`)
 	titleMatch := titleRegex.FindStringSubmatch(htmlContent)
 	if len(titleMatch) >= 2 {

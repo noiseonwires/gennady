@@ -35,7 +35,7 @@ func (b *Bot) handleCruelMuteIfActive(message *tgbotapi.Message) bool {
 		message.From.ID, message.Chat.ID, describeCruelMutedMessage(message))
 
 	// Delete the offending message.
-	if err := b.tg.DeleteMessage(message.Chat.ID, message.MessageID); err != nil {
+	if err := b.deleteMessage(message.Chat.ID, message.MessageID); err != nil {
 		log.Printf("Cruel-mute: failed to delete message %d from user %d in chat %d: %v",
 			message.MessageID, message.From.ID, message.Chat.ID, err)
 	} else {

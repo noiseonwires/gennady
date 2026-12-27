@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"gennadium/internal/i18n"
 )
 
 // parseTime parses a timestamp string stored in SQLite into time.Time.
@@ -444,62 +447,63 @@ func (db *DB) GetWarningMessageID(userID int64, messageID int) (int, error) {
 	return warningMessageID, nil
 }
 
+const visibleAIMessage = `m.is_deleted = 0 AND NOT EXISTS (
+	SELECT 1 FROM actions d WHERE d.chat_id = m.chat_id AND d.message_id = m.message_id AND d.action_type = 'delete')`
+
+const aiMessageModerationMarks = `(EXISTS (
+	SELECT 1 FROM actions w WHERE w.chat_id = m.chat_id AND w.message_id = m.message_id AND w.action_type = 'warn')
+	OR EXISTS (SELECT 1 FROM warnings w WHERE w.chat_id = m.chat_id AND w.message_id = m.message_id)),
+	EXISTS (SELECT 1 FROM actions a WHERE a.chat_id = m.chat_id AND a.message_id = m.message_id AND a.action_type IN ('mute', 'cmute'))`
+
+// FormatAIModerationMarks describes moderation on a message still visible to AI.
+func FormatAIModerationMarks(warned, muted bool, reason string) string {
+	var marks []string
+	if warned {
+		marks = append(marks, i18n.T("ai.mark_warned"))
+	}
+	if muted {
+		marks = append(marks, i18n.T("ai.mark_muted"))
+	}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		marks = append(marks, i18n.Tf("ai.mark_moderation_reason", reason))
+	}
+	if len(marks) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(marks, ", ") + "]"
+}
+
 // GetMessageModerationMarks reports which moderation actions were recorded
 // against a single message: whether the message itself was deleted, and whether
 // its author was warned or muted on account of it. Scoped to (chat_id,
 // message_id) so message-id collisions across chats can't cross-contaminate.
-// Deletions cover every logged "delete" action (auto-moderation, admin and
-// WebUI single deletes, plus the post-mute bulk purge).
+// Deletions include confirmed removals and historical logged "delete" actions.
 func (db *DB) GetMessageModerationMarks(chatID int64, messageID int) (deleted, warned, muted bool, err error) {
 	if messageID == 0 {
 		return false, false, false, nil
 	}
-
-	rows, err := db.conn.Query(
-		`SELECT action_type FROM actions WHERE chat_id = ? AND message_id = ?`,
-		chatID, messageID)
-	if err != nil {
-		return false, false, false, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var actionType string
-		if err := rows.Scan(&actionType); err != nil {
-			continue
-		}
-		switch actionType {
-		case "delete":
-			deleted = true
-		case "warn":
-			warned = true
-		case "mute":
-			muted = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return deleted, warned, muted, err
-	}
-
-	// Warnings live in their own table; a row there also counts as "warned".
-	if !warned {
-		var warnCount int
-		if e := db.conn.QueryRow(
-			`SELECT COUNT(*) FROM warnings WHERE chat_id = ? AND message_id = ?`,
-			chatID, messageID).Scan(&warnCount); e == nil && warnCount > 0 {
-			warned = true
-		}
-	}
-
-	return deleted, warned, muted, nil
+	err = db.conn.QueryRow(`SELECT NOT (`+visibleAIMessage+`), `+aiMessageModerationMarks+`
+		FROM (SELECT chat_id, message_id, COALESCE(
+			(SELECT is_deleted FROM message_info WHERE chat_id = ids.chat_id AND message_id = ids.message_id), 0) AS is_deleted
+			FROM (SELECT ? AS chat_id, ? AS message_id) ids) m`,
+		chatID, messageID).Scan(&deleted, &warned, &muted)
+	return
 }
 
-// GetOldMessages returns messages older than the specified duration, excluding pinned messages
+// MarkMessageDeleted hides a confirmed Telegram deletion from AI history without removing audit data.
+func (db *DB) MarkMessageDeleted(messageID int, chatID int64) error {
+	return db.retryOnTransientError(func() error {
+		_, err := db.conn.Exec(`UPDATE message_info SET is_deleted = 1 WHERE message_id = ? AND chat_id = ?`, messageID, chatID)
+		return err
+	}, "mark message deleted")
+}
+
+// GetOldMessages returns all unpinned queued messages older than the cutoff.
 func (db *DB) GetOldMessages(olderThan time.Time) ([]MessageForDeletion, error) {
 	query := `SELECT message_id, chat_id, created_at, is_pinned FROM messages_for_deletion 
-		WHERE created_at < ? AND is_pinned = 0`
+		WHERE created_at < ? AND is_pinned = 0 ORDER BY created_at`
 
-	rows, err := db.conn.Query(query, olderThan)
+	rows, err := db.conn.Query(query, olderThan.UTC().Format("2006-01-02 15:04:05.999999999"))
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +521,7 @@ func (db *DB) GetOldMessages(olderThan time.Time) ([]MessageForDeletion, error) 
 		messages = append(messages, msg)
 	}
 
-	return messages, nil
+	return messages, rows.Err()
 }
 
 // RemoveMessageFromDeletion removes a message from the deletion queue
@@ -1040,6 +1044,7 @@ const (
 type AIMessageSearchOptions struct {
 	ChatID       int64
 	TopicID      *int
+	ThreadRootID *int
 	UserID       *int64
 	UserName     string
 	TextContains string
@@ -1047,6 +1052,23 @@ type AIMessageSearchOptions struct {
 	To           *time.Time
 	Limit        int
 	Offset       int
+}
+
+// threadMessageIDs selects only the root and replies connected to it in this chat.
+const threadMessageIDs = `(WITH RECURSIVE thread(message_id) AS (
+	SELECT ?
+	UNION
+	SELECT child.message_id FROM message_info child
+	JOIN thread parent ON child.reply_to_message_id = parent.message_id
+	WHERE child.chat_id = ?
+) SELECT message_id FROM thread)`
+
+func (db *DB) IsMessageInThread(chatID int64, threadRootID, messageID int) (bool, error) {
+	var found bool
+	err := db.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM message_info
+		WHERE chat_id = ? AND message_id = ? AND message_id IN `+threadMessageIDs+`)`,
+		chatID, messageID, threadRootID, chatID).Scan(&found)
+	return found, err
 }
 
 func escapeLikeLiteral(value string) string {
@@ -1079,6 +1101,7 @@ func (db *DB) SearchMessagesForAI(options AIMessageSearchOptions) ([]MessageInfo
 	}
 
 	where, args := buildMessageFilter(options.ChatID, "")
+	where = append(where, visibleAIMessage)
 	if options.UserID != nil {
 		where = append(where, "m.user_id = ?")
 		args = append(args, *options.UserID)
@@ -1090,6 +1113,10 @@ func (db *DB) SearchMessagesForAI(options AIMessageSearchOptions) ([]MessageInfo
 	if options.TopicID != nil {
 		where = append(where, "m.message_thread_id = ?")
 		args = append(args, *options.TopicID)
+	}
+	if options.ThreadRootID != nil {
+		where = append(where, "m.message_id IN "+threadMessageIDs)
+		args = append(args, *options.ThreadRootID, options.ChatID)
 	}
 	if text := strings.TrimSpace(options.TextContains); text != "" {
 		where = append(where, `LOWER(COALESCE(m.text, '')) LIKE ? ESCAPE '\'`)
@@ -1231,12 +1258,37 @@ func scanEnrichedMessage(s rowScanner, m *MessageInfoEnriched) error {
 	return nil
 }
 
+// SQLite and libSQL's built-in LIKE only folds ASCII. Use GLOB character
+// classes to express Unicode simple case folding without a DB extension.
+func caseInsensitiveSubstringGlob(text string) string {
+	var pattern strings.Builder
+	pattern.WriteByte('*')
+	for _, r := range text {
+		folded := unicode.SimpleFold(r)
+		if folded == r && r != '*' && r != '?' && r != '[' {
+			pattern.WriteRune(r)
+			continue
+		}
+		pattern.WriteByte('[')
+		pattern.WriteRune(r)
+		for ; folded != r; folded = unicode.SimpleFold(folded) {
+			pattern.WriteRune(folded)
+		}
+		pattern.WriteByte(']')
+	}
+	pattern.WriteByte('*')
+	return pattern.String()
+}
+
 // GetRecentMessagesForUIEnriched returns recent messages enriched with action
-// info. Results can be narrowed by chat (chatID != 0) and/or by author
-// (userFilter matches a user id exactly or a username substring,
-// case-insensitive, with any leading "@" ignored). Empty filters match all.
-func (db *DB) GetRecentMessagesForUIEnriched(limit, offset int, chatID int64, userFilter string) ([]MessageInfoEnriched, int, error) {
+// info and optionally filters them by chat, author and a case-insensitive
+// literal text substring. Empty filters match all.
+func (db *DB) GetRecentMessagesForUIEnriched(limit, offset int, chatID int64, userFilter, textContains string) ([]MessageInfoEnriched, int, error) {
 	where, args := buildMessageFilter(chatID, userFilter)
+	if textContains != "" {
+		where = append(where, "m.text GLOB ?")
+		args = append(args, caseInsensitiveSubstringGlob(textContains))
+	}
 	whereSQL := ""
 	if len(where) > 0 {
 		whereSQL = " WHERE " + strings.Join(where, " AND ")
@@ -1247,7 +1299,7 @@ func (db *DB) GetRecentMessagesForUIEnriched(limit, offset int, chatID int64, us
 		return nil, 0, err
 	}
 
-	query := enrichedMessageSelect + whereSQL + ` ORDER BY m.timestamp DESC LIMIT ? OFFSET ?`
+	query := enrichedMessageSelect + whereSQL + ` ORDER BY m.timestamp DESC, m.message_id DESC, m.chat_id DESC LIMIT ? OFFSET ?`
 
 	queryArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := db.conn.Query(query, queryArgs...)
@@ -1265,7 +1317,7 @@ func (db *DB) GetRecentMessagesForUIEnriched(limit, offset int, chatID int64, us
 		messages = append(messages, m)
 	}
 
-	return messages, total, nil
+	return messages, total, rows.Err()
 }
 
 // GetMessageInfoEnriched returns a single message hydrated the same way as the
@@ -1342,21 +1394,29 @@ func (db *DB) IsMessageInDeletionQueue(messageID int, chatID int64) (bool, error
 
 // GetRecentUserMessages returns the last N messages for a specific user in a chat from message_info within the specified hours
 func (db *DB) GetRecentUserMessages(userID int64, chatID int64, limit int, hoursBack int) ([]string, error) {
-	return db.getRecentUserMessages(userID, chatID, nil, limit, hoursBack)
+	return db.getRecentUserMessages(userID, chatID, nil, nil, limit, hoursBack)
 }
 
 // GetRecentUserMessagesInTopic returns recent user messages restricted to one topic.
 func (db *DB) GetRecentUserMessagesInTopic(userID int64, chatID int64, topicID int, limit int, hoursBack int) ([]string, error) {
-	return db.getRecentUserMessages(userID, chatID, &topicID, limit, hoursBack)
+	return db.getRecentUserMessages(userID, chatID, &topicID, nil, limit, hoursBack)
 }
 
-func (db *DB) getRecentUserMessages(userID int64, chatID int64, topicID *int, limit int, hoursBack int) ([]string, error) {
-	query := `SELECT text, reactions FROM message_info 
-		WHERE user_id = ? AND chat_id = ?`
+func (db *DB) GetRecentUserMessagesInThread(userID int64, chatID int64, threadRootID int, limit int, hoursBack int) ([]string, error) {
+	return db.getRecentUserMessages(userID, chatID, nil, &threadRootID, limit, hoursBack)
+}
+
+func (db *DB) getRecentUserMessages(userID int64, chatID int64, topicID, threadRootID *int, limit int, hoursBack int) ([]string, error) {
+	query := `SELECT text, reactions, moderation_reason, ` + aiMessageModerationMarks + `
+		FROM message_info m WHERE user_id = ? AND chat_id = ? AND ` + visibleAIMessage
 	args := []any{userID, chatID}
 	if topicID != nil {
 		query += ` AND message_thread_id = ?`
 		args = append(args, *topicID)
+	}
+	if threadRootID != nil {
+		query += ` AND message_id IN ` + threadMessageIDs
+		args = append(args, *threadRootID, chatID)
 	}
 	query += ` AND text IS NOT NULL AND text != '' AND timestamp >= ?
 		ORDER BY timestamp DESC LIMIT ?`
@@ -1371,30 +1431,34 @@ func (db *DB) getRecentUserMessages(userID int64, chatID int64, topicID *int, li
 
 	var messages []string
 	for rows.Next() {
-		var messageText string
-		var reactions string
-		if err := rows.Scan(&messageText, &reactions); err != nil {
+		var messageText, reactions, reason string
+		var warned, muted bool
+		if err := rows.Scan(&messageText, &reactions, &reason, &warned, &muted); err != nil {
 			return nil, err
 		}
-		messages = append(messages, messageText+formatReactionsTag(reactions))
+		messages = append(messages, messageText+formatReactionsTag(reactions)+FormatAIModerationMarks(warned, muted, reason))
 	}
 
-	return messages, nil
+	return messages, rows.Err()
 }
 
 // GetMessagesByUsersInRange returns messages from the given users in the given chat
 // whose message_id falls within [minMsgID, maxMsgID], excluding excludeMsgIDs and
 // messages older than since. Results are ordered by message_id ASC and capped at limit.
 func (db *DB) GetMessagesByUsersInRange(chatID int64, userIDs []int64, minMsgID, maxMsgID int, excludeMsgIDs []int, since time.Time, limit int) ([]MessageInfo, error) {
-	return db.getMessagesByUsersInRange(chatID, nil, userIDs, minMsgID, maxMsgID, excludeMsgIDs, since, limit)
+	return db.getMessagesByUsersInRange(chatID, nil, nil, userIDs, minMsgID, maxMsgID, excludeMsgIDs, since, limit)
 }
 
 // GetMessagesByUsersInRangeInTopic restricts adjacent messages to one topic.
 func (db *DB) GetMessagesByUsersInRangeInTopic(chatID int64, topicID int, userIDs []int64, minMsgID, maxMsgID int, excludeMsgIDs []int, since time.Time, limit int) ([]MessageInfo, error) {
-	return db.getMessagesByUsersInRange(chatID, &topicID, userIDs, minMsgID, maxMsgID, excludeMsgIDs, since, limit)
+	return db.getMessagesByUsersInRange(chatID, &topicID, nil, userIDs, minMsgID, maxMsgID, excludeMsgIDs, since, limit)
 }
 
-func (db *DB) getMessagesByUsersInRange(chatID int64, topicID *int, userIDs []int64, minMsgID, maxMsgID int, excludeMsgIDs []int, since time.Time, limit int) ([]MessageInfo, error) {
+func (db *DB) GetMessagesByUsersInRangeInThread(chatID int64, threadRootID int, userIDs []int64, minMsgID, maxMsgID int, excludeMsgIDs []int, since time.Time, limit int) ([]MessageInfo, error) {
+	return db.getMessagesByUsersInRange(chatID, nil, &threadRootID, userIDs, minMsgID, maxMsgID, excludeMsgIDs, since, limit)
+}
+
+func (db *DB) getMessagesByUsersInRange(chatID int64, topicID, threadRootID *int, userIDs []int64, minMsgID, maxMsgID int, excludeMsgIDs []int, since time.Time, limit int) ([]MessageInfo, error) {
 	if len(userIDs) == 0 || limit <= 0 || minMsgID > maxMsgID {
 		return nil, nil
 	}
@@ -1402,14 +1466,18 @@ func (db *DB) getMessagesByUsersInRange(chatID int64, topicID *int, userIDs []in
 	userPlaceholders := strings.Repeat("?,", len(userIDs))
 	userPlaceholders = userPlaceholders[:len(userPlaceholders)-1]
 
-	query := `SELECT message_id, chat_id, user_id, username, text, reply_to_message_id, timestamp, extra_info, reactions
-		FROM message_info
-		WHERE chat_id = ?`
+	query := `SELECT message_id, chat_id, user_id, username, text, reply_to_message_id, timestamp, extra_info, reactions, moderation_reason
+		FROM message_info m
+		WHERE chat_id = ? AND ` + visibleAIMessage
 	args := make([]interface{}, 0, len(userIDs)+6+len(excludeMsgIDs))
 	args = append(args, chatID)
 	if topicID != nil {
 		query += ` AND message_thread_id = ?`
 		args = append(args, *topicID)
+	}
+	if threadRootID != nil {
+		query += ` AND message_id IN ` + threadMessageIDs
+		args = append(args, *threadRootID, chatID)
 	}
 	query += ` AND user_id IN (` + userPlaceholders + `)
 		AND message_id BETWEEN ? AND ?
@@ -1444,7 +1512,7 @@ func (db *DB) getMessagesByUsersInRange(chatID int64, topicID *int, userIDs []in
 		var info MessageInfo
 		var tsStr string
 		if err := rows.Scan(&info.MessageID, &info.ChatID, &info.UserID,
-			&info.Username, &info.Text, &info.ReplyToMessageID, &tsStr, &info.ExtraInfo, &info.Reactions); err != nil {
+			&info.Username, &info.Text, &info.ReplyToMessageID, &tsStr, &info.ExtraInfo, &info.Reactions, &info.ModerationReason); err != nil {
 			return nil, err
 		}
 		info.Timestamp = parseTime(tsStr)
@@ -1750,28 +1818,62 @@ func (db *DB) PerformDatabaseCleanup(messageRetentionHours, warningRetentionHour
 	return results, nil
 }
 
-// GetRecentMessagesWithUsernames gets recent messages with usernames for enhanced daily summaries
-// Filters by chatID to ensure chat-specific summaries
+// GetRecentMessagesWithUsernames gets visible recent chat messages for creative replies.
 func (db *DB) GetRecentMessagesWithUsernames(chatID int64, hoursBack int, botUserID int64) ([]string, error) {
-	return db.getRecentMessagesWithUsernames(chatID, nil, hoursBack, botUserID)
+	return db.getRecentMessagesWithUsernames(chatID, nil, nil, hoursBack, botUserID)
 }
 
 // GetRecentMessagesWithUsernamesInTopic restricts recent messages to one topic.
 func (db *DB) GetRecentMessagesWithUsernamesInTopic(chatID int64, topicID int, hoursBack int, botUserID int64) ([]string, error) {
-	return db.getRecentMessagesWithUsernames(chatID, &topicID, hoursBack, botUserID)
+	return db.getRecentMessagesWithUsernames(chatID, &topicID, nil, hoursBack, botUserID)
 }
 
-func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBack int, botUserID int64) ([]string, error) {
-	query := `SELECT m.message_id, m.text, m.timestamp, m.username, m.reply_to_message_id, m.chat_id, m.extra_info, m.reactions, m.media_group_id
+func (db *DB) GetRecentMessagesWithUsernamesInThread(chatID int64, threadRootID int, hoursBack int, botUserID int64) ([]string, error) {
+	return db.getRecentMessagesWithUsernames(chatID, nil, &threadRootID, hoursBack, botUserID)
+}
+
+func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID, threadRootID *int, hoursBack int, botUserID int64) ([]string, error) {
+	entries, err := db.getRecentAIHistory(chatID, topicID, threadRootID, hoursBack, botUserID, true)
+	if err != nil {
+		return nil, err
+	}
+	var messages []string
+	for _, entry := range entries {
+		messages = append(messages, entry.Text)
+	}
+	return messages, nil
+}
+
+type AIHistoryEntry struct {
+	TopicID int
+	Text    string
+}
+
+// GetDailySummaryHistory returns visible messages with their stored forum topic IDs.
+func (db *DB) GetDailySummaryHistory(chatID int64, hoursBack int) ([]AIHistoryEntry, error) {
+	return db.getRecentAIHistory(chatID, nil, nil, hoursBack, 0, false)
+}
+
+func (db *DB) getRecentAIHistory(chatID int64, topicID, threadRootID *int, hoursBack int, botUserID int64, includeModeration bool) ([]AIHistoryEntry, error) {
+	query := `SELECT m.message_id, m.text, m.timestamp, m.username, m.reply_to_message_id, m.extra_info,
+		m.reactions, m.media_group_id, m.message_thread_id`
+	if includeModeration {
+		query += `, m.moderation_reason, ` + aiMessageModerationMarks
+	}
+	query += `
 		FROM message_info m
 		WHERE m.timestamp >= ? AND m.text IS NOT NULL AND m.text != ''
-		AND m.user_id != ? AND m.chat_id = ?`
+		AND m.user_id != ? AND m.chat_id = ? AND ` + visibleAIMessage
 
 	timeThreshold := time.Now().Add(-time.Duration(hoursBack) * time.Hour)
 	args := []any{timeThreshold, botUserID, chatID}
 	if topicID != nil {
 		query += ` AND m.message_thread_id = ?`
 		args = append(args, *topicID)
+	}
+	if threadRootID != nil {
+		query += ` AND m.message_id IN ` + threadMessageIDs
+		args = append(args, *threadRootID, chatID)
 	}
 	query += ` ORDER BY m.message_id LIMIT 1000`
 
@@ -1781,7 +1883,7 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 	}
 	defer rows.Close()
 
-	var messages []string
+	var messages []AIHistoryEntry
 	var firstMessageID *int
 	var lastShownReplyTo *int // Track the last reply target we showed context for
 	lastMediaGroupID := ""    // Album of the previously emitted entry, for folding
@@ -1792,12 +1894,18 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 		var timestampStr string
 		var username *string
 		var replyToMessageID *int
-		var chatID int64
 		var extraInfo *string
 		var reactions string
 		var mediaGroupID string
+		var messageTopicID int
+		var reason string
+		var warned, muted bool
 
-		err := rows.Scan(&messageID, &messageText, &timestampStr, &username, &replyToMessageID, &chatID, &extraInfo, &reactions, &mediaGroupID)
+		dest := []any{&messageID, &messageText, &timestampStr, &username, &replyToMessageID, &extraInfo, &reactions, &mediaGroupID, &messageTopicID}
+		if includeModeration {
+			dest = append(dest, &reason, &warned, &muted)
+		}
+		err := rows.Scan(dest...)
 		if err != nil {
 			log.Printf("Error scanning message row: %v", err)
 			continue // Skip problematic rows
@@ -1811,13 +1919,14 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 		// Telegram delivers an album as one message per item, all sharing a
 		// media_group_id. Fold the follow-up items into the entry emitted for the
 		// first one so the AI sees a single post instead of N fragments.
-		if mediaGroupID != "" && mediaGroupID == lastMediaGroupID && len(messages) > 0 {
+		marks := FormatAIModerationMarks(warned, muted, reason)
+		if mediaGroupID != "" && mediaGroupID == lastMediaGroupID && len(messages) > 0 && messages[len(messages)-1].TopicID == messageTopicID {
 			last := len(messages) - 1
-			messages[last] += " " + messageText
+			messages[last].Text += " " + messageText
 			if extraInfo != nil && *extraInfo != "" {
-				messages[last] += "\n" + *extraInfo
+				messages[last].Text += "\n" + *extraInfo
 			}
-			messages[last] += formatReactionsTag(reactions)
+			messages[last].Text += formatReactionsTag(reactions) + marks
 			continue
 		}
 		lastMediaGroupID = mediaGroupID
@@ -1858,13 +1967,8 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 		}
 
 		// Append reaction tag (emoji→count) if present.
-		formattedMessage += formatReactionsTag(reactions)
+		formattedMessage += formatReactionsTag(reactions) + marks
 
-		// Add reply context based on reply type:
-		// - Previous-day reply (replyToMessageID < firstMessageID): full quote
-		// - Same-day non-consecutive reply (not ID-1): short trimmed preview
-		// - Consecutive reply (ID-1): nothing
-		// - If previous message already showed this reply target: nothing
 		// Add reply context based on reply type:
 		// - Previous-day reply (replyToMessageID < firstMessageID): full quote
 		// - Same-day non-consecutive reply (not ID-1): short trimmed preview
@@ -1876,36 +1980,41 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 			isSameAsLastShown := lastShownReplyTo != nil && *lastShownReplyTo == *replyToMessageID
 
 			if (isPreviousDay || !isConsecutive) && !isSameAsLastShown {
-				replyQuery := `SELECT text, username, extra_info FROM message_info WHERE message_id = ? AND chat_id = ?`
-				replyArgs := []any{*replyToMessageID, chatID}
-				if topicID != nil {
-					replyQuery += ` AND message_thread_id = ?`
-					replyArgs = append(replyArgs, *topicID)
+				replyQuery := `SELECT text, username, extra_info`
+				var replyText, replyReason string
+				var replyUsername, replyExtraInfo *string
+				var replyWarned, replyMuted bool
+				replyDest := []any{&replyText, &replyUsername, &replyExtraInfo}
+				if includeModeration {
+					replyQuery += `, moderation_reason, ` + aiMessageModerationMarks
+					replyDest = append(replyDest, &replyReason, &replyWarned, &replyMuted)
 				}
-				var replyText string
-				var replyUsername *string
-				var replyExtraInfo *string
-				if err := db.conn.QueryRow(replyQuery, replyArgs...).Scan(&replyText, &replyUsername, &replyExtraInfo); err == nil {
+				replyQuery += ` FROM message_info m WHERE message_id = ? AND chat_id = ? AND ` + visibleAIMessage
+				replyArgs := []any{*replyToMessageID, chatID}
+				if topicID != nil || !includeModeration {
+					replyQuery += ` AND message_thread_id = ?`
+					replyArgs = append(replyArgs, messageTopicID)
+				}
+				if threadRootID != nil {
+					replyQuery += ` AND message_id IN ` + threadMessageIDs
+					replyArgs = append(replyArgs, *threadRootID, chatID)
+				}
+				if err := db.conn.QueryRow(replyQuery, replyArgs...).Scan(replyDest...); err == nil {
 					replyContent := composeReplyContext(replyText, replyExtraInfo)
 
 					if replyContent != "" {
 						replyUserDisplay := "Аноним"
 						if replyUsername != nil && *replyUsername != "" {
 							replyUserDisplay = strings.TrimPrefix(*replyUsername, "@")
+						} else if !errors.Is(err, sql.ErrNoRows) {
+							return nil, err
 						}
 
-						if isPreviousDay {
-							// Full quote for previous-day replies
-							formattedMessage += fmt.Sprintf(" (ответ на [%s]: \"%s\")", replyUserDisplay, replyContent)
-						} else {
-							// Short trimmed preview for same-day non-consecutive replies
-							trimmedReply := replyContent
-							runes := []rune(replyContent)
-							if len(runes) > 50 {
-								trimmedReply = string(runes[:50]) + "..."
-							}
-							formattedMessage += fmt.Sprintf(" (ответ на [%s]: \"%s\")", replyUserDisplay, trimmedReply)
+						if runes := []rune(replyContent); !isPreviousDay && len(runes) > 50 {
+							replyContent = string(runes[:50]) + "..."
 						}
+						replyContent += FormatAIModerationMarks(replyWarned, replyMuted, replyReason)
+						formattedMessage += fmt.Sprintf(" (ответ на [%s]: \"%s\")", replyUserDisplay, replyContent)
 						// Update last shown reply target
 						lastShownReplyTo = replyToMessageID
 					}
@@ -1913,12 +2022,12 @@ func (db *DB) getRecentMessagesWithUsernames(chatID int64, topicID *int, hoursBa
 			}
 		}
 
-		messages = append(messages, formattedMessage)
+		messages = append(messages, AIHistoryEntry{TopicID: messageTopicID, Text: formattedMessage})
 	}
 
 	log.Printf("GetRecentMessagesWithUsernames: Retrieved %d messages from database", len(messages))
 
-	return messages, nil
+	return messages, rows.Err()
 }
 
 // VacuumDatabase runs VACUUM to reclaim space and optimize the database.

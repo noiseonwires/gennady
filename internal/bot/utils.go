@@ -385,6 +385,20 @@ func (b *Bot) sendDebugToSuperAdmin(text string) {
 	}
 }
 
+func messageAlreadyDeleted(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "message to delete not found")
+}
+
+func (b *Bot) deleteMessage(chatID int64, messageID int) error {
+	err := b.tg.DeleteMessage(chatID, messageID)
+	if err == nil || messageAlreadyDeleted(err) {
+		if markErr := b.db.MarkMessageDeleted(messageID, chatID); markErr != nil {
+			log.Printf("Error recording deletion of message %d in chat %d: %v", messageID, chatID, markErr)
+		}
+	}
+	return err
+}
+
 // deleteMessageWithRetry deletes a Telegram message, retrying on transient
 // failures (HTTP 429 rate limiting and 5xx server errors). Telegram's
 // retry_after hint is honored when present. This matters for auto-moderation:
@@ -398,14 +412,14 @@ func (b *Bot) deleteMessageWithRetry(chatID int64, messageID int) error {
 	const maxAttempts = 4
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		err := b.tg.DeleteMessage(chatID, messageID)
+		err := b.deleteMessage(chatID, messageID)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 
 		// Already-deleted messages are a success for our purposes.
-		if strings.Contains(strings.ToLower(err.Error()), "message to delete not found") {
+		if messageAlreadyDeleted(err) {
 			return nil
 		}
 

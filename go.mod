@@ -3,7 +3,7 @@ module gennadium
 go 1.27.3
 
 require (
-	github.com/go-telegram/bot v1.27.0
+	github.com/go-telegram/bot v1.31.1
 	github.com/stretchr/testify v1.12.1
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
 	github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9

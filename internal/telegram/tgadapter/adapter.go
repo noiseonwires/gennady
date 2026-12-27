@@ -109,7 +109,7 @@ func toSentMessage(m *models.Message) telegram.Message {
 		MessageID:       m.ID,
 		Chat:            toChat(m.Chat),
 		From:            toUser(m.From),
-		Text:            m.Text,
+		Text:            messageText(m),
 		Date:            m.Date,
 		MessageThreadID: m.MessageThreadID,
 	}

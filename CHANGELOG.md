@@ -4,6 +4,41 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
+### Added
+
+- Search stored messages in the Web UI by case-insensitive text, including
+  non-ASCII text. The search can be combined with the chat and author filters.
+- Optional URL rewrites for link summaries, with disabled-by-default examples
+  for X posts and YouTube metadata and support for explicitly trusted internal
+  extractors. If a rewrite fails, the bot tries the original URL.
+- Optional AI web-search fallback when link extraction fails. It sends only the
+  URL and requires a source before posting a summary.
+
+### Changed
+
+- Daily AI summaries group forum messages by topic. Creative replies and their
+  history tools respect discussion threads outside forums when topic-only
+  context is enabled, and include moderation notes for messages still visible.
+- Scheduled message cleanup sweeps all queued, unpinned messages past the
+  retention cutoff, including after retention is shortened. It keeps failed
+  deletions queued for retry and drops entries that Telegram reports cannot be
+  deleted after 48 hours. It warns when retention exceeds 40 hours.
+
+### Fixed
+
+- Telegram rich-format messages now retain their text, nested blocks, captions
+  and link targets in stored history and moderation instead of appearing empty.
+- Web UI normal and cruel mutes now offer an explicit choice to keep existing
+  messages, independently of mute duration. Cruel-mute prompts clarify that
+  automatic deletion applies to new messages while the mute is active.
+- AI summaries and creative replies leave out messages the bot knows were
+  deleted. Moderation warnings explain the existing decision instead of
+  re-evaluating the message, using safety flags when no verdict is available.
+- Link summaries try another model when the response falls below the configured
+  minimum length, including empty responses.
+
 ## [1.4.0] - 2026-11-13
 
 ### Added
@@ -114,6 +149,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - Bot mentions/replies aimed at the bot's own messages now get a creative reply
   instead of the moderation path; caption mentions are detected.
 
+[1.5.0]: https://github.com/noiseonwires/gennady/releases/tag/v1.5.0
 [1.4.0]: https://github.com/noiseonwires/gennady/releases/tag/v1.4.0
 [1.3.0]: https://github.com/noiseonwires/gennady/releases/tag/v1.3.0
 [1.2.0]: https://github.com/noiseonwires/gennady/releases/tag/v1.2.0

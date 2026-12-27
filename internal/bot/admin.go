@@ -169,7 +169,7 @@ func (b *Bot) handleSuperAdminCommand(message *tgbotapi.Message) bool {
 			return true
 		}
 		log.Printf("Super admin %d: deleting message %d from chat %d", message.From.ID, messageID, targetChatID)
-		if err := b.tg.DeleteMessage(targetChatID, messageID); err != nil {
+		if err := b.deleteMessage(targetChatID, messageID); err != nil {
 			log.Printf("Super admin: error deleting message: %v", err)
 		} else {
 			replyOK()

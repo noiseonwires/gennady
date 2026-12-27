@@ -97,10 +97,15 @@ function configSection(sectionId) {
         },
 
         isTextarea(f) {
-            return f.type === 'string' && !f.sensitive &&
+            return f.key === 'ai.link_summaries.url_rewrite_rules' || f.type === 'string' && !f.sensitive &&
                 (f.key.includes('prompt.') || f.key.includes('chat_rules') ||
                  f.key.includes('warning_mute') || f.key.includes('new_user_rules') ||
                  f.key === 'night_mode.message' || f.key === 'night_mode.muted_message');
+        },
+
+        textareaValue(key) {
+            const value = this.values[key];
+            return Array.isArray(value) ? value.join('\n') : (value ?? '');
         },
 
         insertPh(ev, key, name) {
@@ -144,6 +149,8 @@ function configSection(sectionId) {
                             topic: Number.isFinite(t) ? t : -1,
                         };
                     }) : [];
+                } else if (key === 'ai.link_summaries.url_rewrite_rules') {
+                    updates[key] = this.textareaValue(key).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
                 } else if (ftype.startsWith('[]')) {
                     // Existing slice handling: comma-separated text input → typed array.
                     // Also accept arrays-in-place (already-coerced) for forward-compat.

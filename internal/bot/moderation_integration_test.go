@@ -223,7 +223,7 @@ func TestAutomaticWarningNewUserContentFilterUsesSafetyFlags(t *testing.T) {
 		calls++
 		if calls == 2 {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"code":"content_filter","innererror":{"content_filter_result":{"violence":{"filtered":true,"severity":"high"}}}}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":"content_filter","innererror":{"code":"ResponsibleAIPolicyViolation","content_filter_result":{"hate":{"filtered":true,"severity":"medium"},"jailbreak":{"detected":false,"filtered":false},"self_harm":{"filtered":false,"severity":"safe"},"sexual":{"filtered":false,"severity":"safe"},"violence":{"filtered":false,"severity":"safe"}}}}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
@@ -232,11 +232,21 @@ func TestAutomaticWarningNewUserContentFilterUsesSafetyFlags(t *testing.T) {
 	b.moderatedMsgs = make(map[string]time.Time)
 	b.config.AI.ContentModeration.FullModelFirstMessages = 1
 	b.config.AI.ContentModeration.Rules = []config.ModerationRule{{Trigger: ContentSecurityTrigger, Action: "warn"}}
-	b.config.AI.ContentModeration.WarningPrompt = config.PromptPair{User: "{{message}}"}
+	b.config.AI.ContentModeration.WarningPrompt = config.PromptPair{
+		System: "{{moderation_verdict}}",
+		User:   "{{message}}\n{{user_message}}",
+	}
 
 	assert.True(t, b.analyzeMessage(b.newInboundContext(testMessage(-100, 7, 55, "original blocked content"), false)))
 	assert.Equal(t, 3, calls)
-	assert.Contains(t, rt.last().Body, "violence: high")
+	var request struct{ Messages []Message }
+	require.NoError(t, json.Unmarshal([]byte(rt.last().Body), &request))
+	require.Len(t, request.Messages, 2)
+	assert.Contains(t, request.Messages[0].Content, ContentSecurityTrigger+"\n")
+	assert.Contains(t, request.Messages[0].Content, "hate: medium")
+	assert.Contains(t, request.Messages[0].Content, "not to moderate the message again")
+	assert.Contains(t, request.Messages[0].Content, "Only filtered categories indicate a safety-filter violation")
+	assert.Contains(t, request.Messages[1].Content, "hate: medium")
 	assert.NotContains(t, rt.last().Body, "original blocked content")
 }
 
@@ -270,7 +280,7 @@ func TestManualWarningUsesStoredModerationContext(t *testing.T) {
 				require.NotNil(t, rt.last())
 				var request struct{ Messages []Message }
 				require.NoError(t, json.Unmarshal([]byte(rt.last().Body), &request))
-				assert.Equal(t, "specific moderation reason", request.Messages[0].Content)
+				assert.Contains(t, request.Messages[0].Content, "specific moderation reason\n\n")
 				if filtered {
 					assert.Contains(t, request.Messages[1].Content, "violence: high")
 					assert.NotContains(t, rt.last().Body, contentPolicyPlaceholder)

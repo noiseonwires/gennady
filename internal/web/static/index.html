@@ -304,13 +304,17 @@
                                 <option :value="String(c.id)" x-text="c.title || ('#' + c.id)"></option>
                             </template>
                         </select>
-                        <template x-if="chatFilter || userFilter">
+                        <template x-if="chatFilter || userFilter || textFilter">
                             <button class="prof-sort-btn" @click="clearFilters()" x-text="$store.i18n.t('msg_filter_clear')"></button>
                         </template>
                         <span class="prof-search-wrap">
                             <input type="search" class="prof-search" x-model="userFilter"
                                    @input.debounce.350ms="applyFilters()"
                                    :placeholder="$store.i18n.t('msg_filter_user_ph')">
+                            <input type="search" class="prof-search" x-model="textFilter"
+                                   @input.debounce.350ms="applyFilters()"
+                                   :aria-label="$store.i18n.t('msg_filter_text_ph')"
+                                   :placeholder="$store.i18n.t('msg_filter_text_ph')">
                         </span>
                     </div>
                     <template x-if="loading">
@@ -1548,7 +1552,12 @@
                                                             </template>
                                                         </div>
                                                     </template>
-                                                    <textarea x-model="values[f.key]" :data-phkey="f.key" :disabled="$store.app.envOverrides.has(f.key)"></textarea>
+                                                    <template x-if="f.key === 'ai.link_summaries.url_rewrite_rules'">
+                                                        <textarea :value="textareaValue(f.key)" @input="values[f.key] = $event.target.value" :disabled="$store.app.envOverrides.has(f.key)"></textarea>
+                                                    </template>
+                                                    <template x-if="f.key !== 'ai.link_summaries.url_rewrite_rules'">
+                                                        <textarea x-model="values[f.key]" :data-phkey="f.key" :disabled="$store.app.envOverrides.has(f.key)"></textarea>
+                                                    </template>
                                                 </div>
                                             </template>
                                             <!-- Sensitive -->

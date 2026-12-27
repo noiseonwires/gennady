@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gennadium/internal/config"
+	"gennadium/internal/database"
 	"gennadium/internal/telegram"
 
 	"github.com/stretchr/testify/assert"
@@ -123,6 +124,68 @@ func TestCreativeReply_PlainReplyToBotGeneratesReply(t *testing.T) {
 	assert.Equal(t, 100, tg.SentMessages[0].ReplyToMessageID)
 	assert.Equal(t, 42, tg.SentMessages[0].MessageThreadID)
 	assert.Contains(t, tg.SentMessages[0].Text, "a witty reply")
+}
+
+func TestCreativeReply_DiscussionContextSetting(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		enabled   bool
+		threadID  int
+		wantOther bool
+	}{
+		{name: "explicit thread", enabled: true, threadID: 50},
+		{name: "inferred thread", enabled: true},
+		{name: "chat wide", enabled: false, threadID: 50, wantOther: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var prompt string
+			b, tg, _ := newIntegrationBot(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				prompt = string(body)
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"a witty reply"}}]}`))
+			})
+			creativeModerationConfig(b)
+			b.config.AI.CreativeReplies.ContextOnlyCurrentTopic = &test.enabled
+			root, parent, otherRoot := 50, 51, 60
+			now := time.Now()
+			for _, message := range []database.MessageInfo{
+				{MessageID: 51, ChatID: -100, UserID: 7, Username: "alice", Text: "relevant comment", ReplyToMessageID: &root, Timestamp: now},
+				{MessageID: 61, ChatID: -100, UserID: 7, Username: "alice", Text: "unrelated comment", ReplyToMessageID: &otherRoot, Timestamp: now},
+				{MessageID: 100, ChatID: -100, UserID: 7, Username: "alice", Text: "ask bot", ReplyToMessageID: &parent, Timestamp: now},
+			} {
+				require.NoError(t, b.db.StoreMessageInfo(&message))
+			}
+			msg := testMessage(-100, 7, 100, "@testbot what do you think")
+			msg.MessageThreadID = test.threadID
+			msg.ReplyToMessage = testMessage(-100, b.botSelf.ID, 51, "relevant comment")
+			b.creativeReply(msg, msg, false)
+			require.Len(t, tg.SentMessages, 1)
+			assert.Contains(t, prompt, "relevant comment")
+			if test.wantOther {
+				assert.Contains(t, prompt, "unrelated comment")
+			} else {
+				assert.NotContains(t, prompt, "unrelated comment")
+			}
+		})
+	}
+}
+
+func TestCreativeDiscussionThreadRoot_MissingAndCyclicParents(t *testing.T) {
+	b, _ := newMockBot(t)
+	msg := testMessage(-100, 7, 100, "reply")
+	msg.ReplyToMessage = testMessage(-100, 8, 51, "parent")
+	root, err := b.creativeDiscussionThreadRoot(msg)
+	require.NoError(t, err)
+	assert.Equal(t, 51, root)
+
+	replyTo := 100
+	require.NoError(t, b.db.StoreMessageInfo(&database.MessageInfo{
+		MessageID: 51, ChatID: -100, UserID: 8, Text: "parent",
+		ReplyToMessageID: &replyTo, Timestamp: time.Now(),
+	}))
+	_, err = b.creativeDiscussionThreadRoot(msg)
+	require.ErrorContains(t, err, "cycle")
 }
 
 func TestCreativeReplyMessageIncludesPhotoAnalysis(t *testing.T) {

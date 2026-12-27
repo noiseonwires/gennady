@@ -100,7 +100,7 @@ func (b *Bot) handleNightModeMessage(message *tgbotapi.Message, muted bool) {
 		MessageThreadID:  messageTopic(message),
 	})
 
-	if delErr := b.tg.DeleteMessage(message.Chat.ID, message.MessageID); delErr != nil {
+	if delErr := b.deleteMessage(message.Chat.ID, message.MessageID); delErr != nil {
 		log.Printf("Night mode: failed to delete message %d in chat %d: %v", message.MessageID, message.Chat.ID, delErr)
 	} else {
 		log.Printf("Night mode: deleted message %d in chat %d", message.MessageID, message.Chat.ID)

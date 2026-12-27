@@ -113,7 +113,11 @@ func collectStringKV(v reflect.Value, prefix string, result map[string]string) {
 				for j := 0; j < field.Len(); j++ {
 					parts = append(parts, field.Index(j).String())
 				}
-				result[key] = strings.Join(parts, ",")
+				separator := ","
+				if field.Type() == reflect.TypeFor[LinkRewriteRules]() {
+					separator = "\n"
+				}
+				result[key] = strings.Join(parts, separator)
 			case reflect.Struct:
 				for j := 0; j < field.Len(); j++ {
 					collectStringKV(field.Index(j), fmt.Sprintf("%s.%d", key, j), result)

@@ -289,7 +289,7 @@ func (b *Bot) generateDailySummaryForChat(chatID int64) (string, error) {
 		return "", fmt.Errorf("Azure AI is not enabled")
 	}
 
-	messages, err := b.db.GetRecentMessagesWithUsernames(chatID, 23, 0)
+	messages, err := b.db.GetDailySummaryHistory(chatID, 23)
 	if err != nil {
 		return "", fmt.Errorf("failed to get recent messages: %v", err)
 	}
@@ -300,13 +300,18 @@ func (b *Bot) generateDailySummaryForChat(chatID int64) (string, error) {
 
 	processedMsgs := 0
 	skippedMsgs := 0
-	var messageTexts []string
-	for _, msg := range messages {
-		if msg != "" && len(msg) > 10 {
-			if len(msg) > 1500 {
-				msg = msg[:1500] + "..."
+	groups := make(map[int][]string)
+	var topicOrder []int
+	for _, entry := range messages {
+		if len(entry.Text) > 10 {
+			msg := entry.Text
+			if runes := []rune(msg); len(runes) > 1500 {
+				msg = string(runes[:1500]) + "..."
 			}
-			messageTexts = append(messageTexts, msg+"\n ")
+			if _, seen := groups[entry.TopicID]; !seen {
+				topicOrder = append(topicOrder, entry.TopicID)
+			}
+			groups[entry.TopicID] = append(groups[entry.TopicID], msg+"\n ")
 			processedMsgs++
 		} else {
 			skippedMsgs++
@@ -319,15 +324,36 @@ func (b *Bot) generateDailySummaryForChat(chatID int64) (string, error) {
 
 	log.Printf("Daily summary for chat %d: %d messages retrieved, %d processed, %d skipped (too short)", chatID, len(messages), processedMsgs, skippedMsgs)
 
-	if len(messageTexts) < 10 {
+	if processedMsgs < 10 {
 		return i18n.T("ai.daily_summary_quiet"), nil
 	}
 
-	combinedText := strings.Join(messageTexts, "\n")
+	grouped := len(topicOrder) > 1 || topicOrder[0] != 0 || b.resolveChatInfo(chatID).IsForum
+	var sections []string
+	for _, topicID := range topicOrder {
+		section := strings.Join(groups[topicID], "\n")
+		if grouped {
+			var heading string
+			switch name := b.topicName(chatID, topicID); {
+			case name != "":
+				heading = i18n.Tf("ai.daily_summary_topic_named", topicID, name)
+			case topicID == 0:
+				heading = i18n.T("ai.daily_summary_topic_general")
+			default:
+				heading = i18n.Tf("ai.daily_summary_topic_unknown", topicID)
+			}
+			section = heading + "\n" + section
+		}
+		sections = append(sections, section)
+	}
+	combinedText := strings.Join(sections, "\n\n")
 
 	replacements := map[string]string{"messages": combinedText}
 	systemPrompt := applyReplacements(b.config.AI.DailySummary.Prompt.System, replacements)
 	prompt := applyReplacements(b.config.AI.DailySummary.Prompt.User, replacements)
+	if grouped {
+		systemPrompt = strings.TrimSpace(systemPrompt + "\n\n" + i18n.T("ai.daily_summary_topic_instruction"))
+	}
 
 	b.dumpPromptToLog("daily_summary", systemPrompt, prompt)
 

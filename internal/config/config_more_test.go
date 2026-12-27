@@ -3,6 +3,8 @@
 package config
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -157,6 +159,60 @@ func TestValidate(t *testing.T) {
 	c.Moderation.ChatIDs = ChatIDList{IDs: []int64{-100}}
 	c.AI.DailySummary.PostTo = ChatTopicList{Refs: []ChatTopicRef{{Chat: -100, Topic: TopicAny}}}
 	require.Error(t, c.Validate())
+}
+
+func TestValidateWarnsWhenChatDeletionRetentionExceeds40Hours(t *testing.T) {
+	var logs bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(originalOutput) })
+
+	cfg := &Config{}
+	cfg.MessageDeletion.ChatDeletionRetentionHours = 40
+	require.NoError(t, cfg.Validate())
+	assert.NotContains(t, logs.String(), "message_deletion.chat_deletion_retention_hours")
+
+	logs.Reset()
+	cfg.MessageDeletion.ChatDeletionRetentionHours = 41
+	require.NoError(t, cfg.Validate())
+	assert.Contains(t, logs.String(), "WARNING: message_deletion.chat_deletion_retention_hours is 41h")
+	assert.Contains(t, logs.String(), "within 48 hours")
+	assert.Contains(t, logs.String(), "scheduler delays")
+}
+
+func TestValidateLinkRewriteRules(t *testing.T) {
+	cfg := &Config{}
+	cfg.AI.LinkSummaries.URLRewriteRules = []string{"missing separator", `[ => https://example.org/`}
+	err := cfg.Validate()
+	require.ErrorContains(t, err, "url_rewrite_rules[0]")
+	require.ErrorContains(t, err, "url_rewrite_rules[1]")
+	cfg.AI.LinkSummaries.URLRewriteRules = []string{`^https://x\.com/(.*)$ => https://api.fxtwitter.com/${1}`}
+	require.NoError(t, cfg.Validate())
+}
+
+func TestValidatePrivateRewriteOrigins(t *testing.T) {
+	var cfg Config
+	cfg.AI.LinkSummaries.PrivateRewriteOrigins = []string{"http://extractor:8080", "https://localhost", "http://[::1]:8080"}
+	require.NoError(t, cfg.Validate())
+	for _, origin := range []string{"extractor:8080", "http://extractor/", "http://extractor?", "http://extractor#", "http://user@extractor"} {
+		cfg.AI.LinkSummaries.PrivateRewriteOrigins = []string{origin}
+		require.ErrorContains(t, cfg.Validate(), "private_rewrite_origins[0]", origin)
+	}
+}
+
+func TestLinkRewriteRulesRoundTripPreservesRegexPunctuation(t *testing.T) {
+	const key = "ai.link_summaries.url_rewrite_rules"
+	rules := LinkRewriteRules{
+		`^https://x\.com/([^/]+)/status/([0-9]{2,20})$ => https://api.fxtwitter.com/${1}/status/${2}`,
+		`^https://example\.org/one;two$ => https://example.org/three`,
+	}
+	source := &Config{}
+	assert.Equal(t, "ok", SetConfigValue(source, key, []any{rules[0], rules[1]}))
+	assert.Equal(t, []string(rules), GetConfigValues(source)[key])
+	target := &Config{}
+	ApplyStringMap(target, ConfigToStringMap(source))
+	require.NoError(t, target.Validate())
+	assert.Equal(t, rules, target.AI.LinkSummaries.URLRewriteRules)
 }
 
 func TestValidateChatRulesOverrides(t *testing.T) {

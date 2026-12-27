@@ -684,13 +684,14 @@ func (h *apiHandler) enrichUIMessage(m database.MessageInfoEnriched) uiMessage {
 func (h *apiHandler) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	offset := 0
+	params := r.URL.Query()
 
-	if v := r.URL.Query().Get("limit"); v != "" {
+	if v := params.Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
 			limit = n
 		}
 	}
-	if v := r.URL.Query().Get("offset"); v != "" {
+	if v := params.Get("offset"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			offset = n
 		}
@@ -699,8 +700,8 @@ func (h *apiHandler) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	// Single message lookup by message_id + chat_id. Returns the same enriched
 	// shape as the list so the reply-chain viewer can render a fetched parent
 	// with all its data.
-	if msgIDStr := r.URL.Query().Get("message_id"); msgIDStr != "" {
-		chatIDStr := r.URL.Query().Get("chat_id")
+	if msgIDStr := params.Get("message_id"); msgIDStr != "" {
+		chatIDStr := params.Get("chat_id")
 		msgID, err1 := strconv.Atoi(msgIDStr)
 		chatID, err2 := strconv.ParseInt(chatIDStr, 10, 64)
 		if err1 != nil || err2 != nil {
@@ -719,18 +720,17 @@ func (h *apiHandler) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// List filters: narrow by chat and/or author. A standalone chat_id (without
-	// message_id) acts as a chat filter; user matches a user id or username
-	// substring. Both are optional - empty means "all".
+	// List filters are optional and can be combined. Unlike the username filter,
+	// the message text is taken literally, including any surrounding spaces.
 	var filterChatID int64
-	if v := r.URL.Query().Get("chat_id"); v != "" {
+	if v := params.Get("chat_id"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			filterChatID = n
 		}
 	}
-	userFilter := strings.TrimSpace(r.URL.Query().Get("user"))
+	userFilter := strings.TrimSpace(params.Get("user"))
 
-	messages, total, err := h.db.GetRecentMessagesForUIEnriched(limit, offset, filterChatID, userFilter)
+	messages, total, err := h.db.GetRecentMessagesForUIEnriched(limit, offset, filterChatID, userFilter, params.Get("text"))
 	if err != nil {
 		writeWebErrf(w, errGetMessagesFailed, "failed to get messages: %v", err)
 		return

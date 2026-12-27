@@ -99,13 +99,13 @@ func (b *Bot) TestExternalAPI(serviceName string) (statusCode int, responseTime 
 		_, err := b.fetchWikipediaOnThisDay()
 		return testResult(start, err)
 	case "extractor_api":
-		_, _, err := b.fetchWithExtractorAPI("https://wikipedia.org")
+		_, _, err := b.fetchWithExtractorAPI("https://wikipedia.org", b.config.AI.LinkSummaries.Cookies)
 		return testResult(start, err)
 	case "diffbot":
-		_, _, _, err := b.fetchWithDiffbot("https://wikipedia.org")
+		_, _, _, err := b.fetchWithDiffbot("https://wikipedia.org", b.config.AI.LinkSummaries.Cookies)
 		return testResult(start, err)
 	case "cloudflare":
-		_, _, err := b.fetchWithCloudflare("https://wikipedia.org")
+		_, _, err := b.fetchWithCloudflare("https://wikipedia.org", b.config.AI.LinkSummaries.Cookies)
 		return testResult(start, err)
 	default:
 		return 0, 0, "unknown service: " + serviceName
@@ -396,25 +396,25 @@ func (b *Bot) DebugURLExtraction(serviceKey, targetURL string) (string, error) {
 	}
 	switch serviceKey {
 	case "extractor_api":
-		c, t, err := b.fetchWithExtractorAPI(targetURL)
+		c, t, err := b.fetchWithExtractorAPI(targetURL, b.config.AI.LinkSummaries.Cookies)
 		if err != nil {
 			return "", err
 		}
 		return encode(result{Service: serviceKey, Content: c, Title: t, Length: len(c)})
 	case "diffbot":
-		c, t, l, err := b.fetchWithDiffbot(targetURL)
+		c, t, l, err := b.fetchWithDiffbot(targetURL, b.config.AI.LinkSummaries.Cookies)
 		if err != nil {
 			return "", err
 		}
 		return encode(result{Service: serviceKey, Content: c, Title: t, Language: l, Length: len(c)})
 	case "cloudflare":
-		c, t, err := b.fetchWithCloudflare(targetURL)
+		c, t, err := b.fetchWithCloudflare(targetURL, b.config.AI.LinkSummaries.Cookies)
 		if err != nil {
 			return "", err
 		}
 		return encode(result{Service: serviceKey, Content: c, Title: t, Length: len(c)})
 	case "manual":
-		c, t, err := b.fetchWithManualExtraction(targetURL)
+		c, t, err := b.fetchWithManualExtraction(targetURL, b.config.AI.LinkSummaries.Cookies)
 		if err != nil {
 			return "", err
 		}

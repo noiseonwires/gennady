@@ -3,6 +3,7 @@
 package bot
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func TestExecuteWithLock_Success(t *testing.T) {
 	b, _ := newMockBot(t)
 	require.NoError(t, b.db.EnsureScheduledEventExists("test_event", "12:00"))
 	ran := false
-	ok := b.executeWithLock("test_event", "12:00", func() { ran = true })
+	ok := b.executeWithLock("test_event", "12:00", taskWithoutError(func() { ran = true }))
 	assert.True(t, ok)
 	assert.True(t, ran)
 
@@ -108,7 +109,7 @@ func TestExecuteWithLock_Success(t *testing.T) {
 func TestExecuteWithLock_PanicReleases(t *testing.T) {
 	b, _ := newMockBot(t)
 	require.NoError(t, b.db.EnsureScheduledEventExists("panicky", "12:00"))
-	ok := b.executeWithLock("panicky", "12:00", func() { panic("boom") })
+	ok := b.executeWithLock("panicky", "12:00", taskWithoutError(func() { panic("boom") }))
 	assert.False(t, ok, "panicking task is not a success")
 
 	// Lock released -> StartedAt cleared so it can be retried.
@@ -130,7 +131,7 @@ func TestExecuteWithLock_AlreadyClaimed(t *testing.T) {
 
 	// A second execute cannot claim it -> task does not run.
 	ran := false
-	ok := b.executeWithLock("busy", "12:00", func() { ran = true })
+	ok := b.executeWithLock("busy", "12:00", taskWithoutError(func() { ran = true }))
 	assert.False(t, ok)
 	assert.False(t, ran)
 }
@@ -141,7 +142,7 @@ func TestCheckIntervalTaskDue_RunsWhenOverdue(t *testing.T) {
 	require.NoError(t, b.db.RecordEventFiredAt("iv", "every 1h", time.Now().Add(-2*time.Hour)))
 
 	ran := false
-	def := scheduledTaskDef{Kind: taskInterval, Interval: time.Hour, Task: func() { ran = true }}
+	def := scheduledTaskDef{Kind: taskInterval, Interval: time.Hour, Task: taskWithoutError(func() { ran = true })}
 	b.checkIntervalTaskDue("iv", def)
 	assert.True(t, ran)
 }
@@ -151,7 +152,7 @@ func TestCheckIntervalTaskDue_SkipsWhenRecent(t *testing.T) {
 	require.NoError(t, b.db.RecordEventFiredAt("iv2", "every 1h", time.Now()))
 
 	ran := false
-	def := scheduledTaskDef{Kind: taskInterval, Interval: time.Hour, Task: func() { ran = true }}
+	def := scheduledTaskDef{Kind: taskInterval, Interval: time.Hour, Task: taskWithoutError(func() { ran = true })}
 	b.checkIntervalTaskDue("iv2", def)
 	assert.False(t, ran)
 }
@@ -218,6 +219,41 @@ func TestCleanupOldMessages(t *testing.T) {
 	inQueue, err := b.db.IsMessageInDeletionQueue(55, -100)
 	require.NoError(t, err)
 	assert.False(t, inQueue)
+}
+
+func TestCleanupOldMessages_ShortenedRetentionRetriesAndHidesOnlyConfirmedDeletions(t *testing.T) {
+	b, tg := newMockBot(t)
+	b.config.MessageDeletion.ChatDeletionRetentionHours = 72
+	now := time.Now().UTC()
+	for i, age := range []time.Duration{44, 30, 23, 40} {
+		_, err := b.db.RecordIncomingMessage(&database.MessageInfo{
+			MessageID: i + 1, ChatID: -100, UserID: 7, Text: "queued message", Timestamp: now.Add(-age * time.Hour),
+		}, database.IncomingMessageOpts{AddToDeletion: true, DeletionPinned: i == 3})
+		require.NoError(t, err)
+	}
+	b.cleanupOldMessages()
+	assert.Empty(t, tg.DeletedIDs)
+
+	b.config.MessageDeletion.ChatDeletionRetentionHours = 24
+	tg.DeleteFunc = func(_ int64, messageID int) error {
+		if messageID == 2 {
+			return errors.New("temporary failure")
+		}
+		return nil
+	}
+	b.cleanupOldMessages()
+	assert.Equal(t, [][2]int64{{-100, 1}, {-100, 2}}, tg.DeletedIDs)
+	for id := 1; id <= 4; id++ {
+		queued, err := b.db.IsMessageInDeletionQueue(id, -100)
+		require.NoError(t, err)
+		assert.Equal(t, id != 1, queued, "queue state for message %d", id)
+		deleted, _, _, err := b.db.GetMessageModerationMarks(-100, id)
+		require.NoError(t, err)
+		assert.Equal(t, id == 1, deleted, "visibility for message %d", id)
+	}
+	tg.DeleteFunc = nil
+	b.cleanupOldMessages()
+	assert.Equal(t, [][2]int64{{-100, 1}, {-100, 2}, {-100, 2}}, tg.DeletedIDs)
 }
 
 func TestPerformDatabaseCleanup(t *testing.T) {

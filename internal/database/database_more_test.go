@@ -364,7 +364,7 @@ func TestGetRecentMessagesForUI(t *testing.T) {
 	assert.Equal(t, 2, total)
 	assert.Len(t, msgs, 2)
 
-	enriched, total, err := db.GetRecentMessagesForUIEnriched(10, 0, 0, "")
+	enriched, total, err := db.GetRecentMessagesForUIEnriched(10, 0, 0, "", "")
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
 	require.Len(t, enriched, 2)

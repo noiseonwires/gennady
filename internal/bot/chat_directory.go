@@ -13,10 +13,6 @@ import (
 
 // ChatInfo is the cached metadata for a single chat surfaced to the web UI
 // and used internally for human-friendly logging.
-//
-// IsForum is not populated from the Telegram Bot API (the SDK pinned in this
-// project predates forum topics on the Chat struct); the field is kept as a
-// stable JSON shape for future enrichment.
 type ChatInfo struct {
 	ID         int64     `json:"id"`
 	Title      string    `json:"title"`
@@ -79,6 +75,7 @@ func (b *Bot) resolveChatInfo(chatID int64) ChatInfo {
 	info := ChatInfo{
 		ID:         chatID,
 		Title:      chat.Title,
+		IsForum:    chat.IsForum,
 		Resolved:   true,
 		ResolvedAt: time.Now(),
 	}
@@ -98,12 +95,13 @@ func (b *Bot) RefreshChatFromUpdate(chat telegram.Chat) {
 		// the moderation-chat directory; only persist non-empty titles.
 		return
 	}
-	if existing, ok := b.chatDir.get(chat.ID); ok && existing.Resolved && existing.Title == title {
+	if existing, ok := b.chatDir.get(chat.ID); ok && existing.Resolved && existing.Title == title && existing.IsForum == chat.IsForum {
 		return
 	}
 	b.chatDir.put(ChatInfo{
 		ID:         chat.ID,
 		Title:      title,
+		IsForum:    chat.IsForum,
 		Resolved:   true,
 		ResolvedAt: time.Now(),
 	})

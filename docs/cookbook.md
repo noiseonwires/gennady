@@ -97,8 +97,11 @@ Placeholders are replaced before the prompt is sent. Each prompt only supports i
 
 For warnings, `{{moderation_verdict}}` contains the decision/reason when available
 (stored reason for manual warnings); light/full verdicts are available during
-automatic moderation. `{{message}}` and the sentence-wrapped `{{user_message}}`
+automatic moderation. `{{message}}` and `{{user_message}}`
 contain safety flags instead of text when Content Security blocked the message.
+These flags are analysis metadata, not a quoted message, and are also the fallback
+for an absent moderation decision. Warnings explain the existing decision rather
+than re-moderating it.
 For creative replies, `{{message}}` includes available image analysis alongside
 the text/caption.
 

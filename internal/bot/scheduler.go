@@ -4,9 +4,11 @@ package bot
 
 import (
 	"fmt"
-	"gennadium/internal/i18n"
 	"log"
+	"strings"
 	"time"
+
+	"gennadium/internal/i18n"
 )
 
 // taskKind distinguishes daily (time-of-day) tasks from interval-based tasks.
@@ -22,8 +24,15 @@ type scheduledTaskDef struct {
 	Kind           taskKind
 	TimeStr        string        // "HH:MM" for daily tasks
 	Interval       time.Duration // for interval tasks
-	Task           func()
+	Task           func() error
 	SeedOnFirstRun bool // seed fake record on first startup so it doesn't fire immediately
+}
+
+func taskWithoutError(task func()) func() error {
+	return func() error {
+		task()
+		return nil
+	}
 }
 
 // lockTimeout returns the configured stale-lock timeout for scheduled events.
@@ -34,7 +43,7 @@ func (b *Bot) lockTimeout() time.Duration {
 // executeWithLock tries to atomically claim a scheduled event, execute the task,
 // and record completion. Returns true if the task was executed.
 // If the lock cannot be acquired (another instance holds it), the task is skipped.
-func (b *Bot) executeWithLock(name string, timeLabel string, task func()) bool {
+func (b *Bot) executeWithLock(name string, timeLabel string, task func() error) bool {
 	claimed, err := b.db.TryClaimScheduledEvent(name, b.lockTimeout())
 	if err != nil {
 		log.Printf("⏰ %s: failed to claim lock: %v, skipping", name, err)
@@ -54,7 +63,10 @@ func (b *Bot) executeWithLock(name string, timeLabel string, task func()) bool {
 				success = false
 			}
 		}()
-		task()
+		if err := task(); err != nil {
+			log.Printf("Scheduler %s: task failed: %v", name, err)
+			success = false
+		}
 	}()
 
 	if success {
@@ -94,13 +106,13 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 		if b.config.AI.MorningGreeting.Enabled {
 			tasks["morning_greeting"] = scheduledTaskDef{
 				Kind: taskDaily, TimeStr: b.config.AI.MorningGreeting.Time,
-				Task: b.sendMorningGreeting,
+				Task: taskWithoutError(b.sendMorningGreeting),
 			}
 		}
 		if b.config.AI.DailySummary.Enabled {
 			tasks["daily_summary"] = scheduledTaskDef{
 				Kind: taskDaily, TimeStr: b.config.AI.DailySummary.Time,
-				Task: b.sendDailySummary, SeedOnFirstRun: true,
+				Task: taskWithoutError(b.sendDailySummary), SeedOnFirstRun: true,
 			}
 		}
 		// ── RSS feeds ──
@@ -111,7 +123,7 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 			feedCopy := feed
 			tasks[rssTaskName(feedCopy.URL)] = scheduledTaskDef{
 				Kind: taskDaily, TimeStr: feedCopy.Time,
-				Task: func() { b.processRssFeed(feedCopy) },
+				Task: taskWithoutError(func() { b.processRssFeed(feedCopy) }),
 			}
 		}
 		// ── Watched websites ──
@@ -129,12 +141,12 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 				tasks[name] = scheduledTaskDef{
 					Kind:     taskInterval,
 					Interval: time.Duration(siteCopy.IntervalHours) * time.Hour,
-					Task:     func() { b.processWatchedSite(siteCopy) },
+					Task:     taskWithoutError(func() { b.processWatchedSite(siteCopy) }),
 				}
 			case siteCopy.Time != "":
 				tasks[name] = scheduledTaskDef{
 					Kind: taskDaily, TimeStr: siteCopy.Time,
-					Task: func() { b.processWatchedSite(siteCopy) },
+					Task: taskWithoutError(func() { b.processWatchedSite(siteCopy) }),
 				}
 			default:
 				log.Printf("🌐 WebsiteWatch: site %q (%s) has no schedule (set interval_hours or time), not scheduled",
@@ -152,7 +164,7 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 	if b.config.AI.Enabled && b.config.AI.UserProfiles.Enabled && b.config.AI.UserProfiles.Time != "" {
 		tasks["user_profiles"] = scheduledTaskDef{
 			Kind: taskDaily, TimeStr: b.config.AI.UserProfiles.Time,
-			Task: b.runUserProfilesUpdate,
+			Task: taskWithoutError(b.runUserProfilesUpdate),
 		}
 	}
 
@@ -161,7 +173,7 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 		tasks["message_cleanup"] = scheduledTaskDef{
 			Kind:     taskInterval,
 			Interval: time.Duration(b.config.MessageDeletion.CleanupIntervalHours) * time.Hour,
-			Task:     b.cleanupOldMessages,
+			Task:     taskWithoutError(b.cleanupOldMessages),
 		}
 	}
 
@@ -170,7 +182,7 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 		tasks["database_cleanup"] = scheduledTaskDef{
 			Kind:     taskInterval,
 			Interval: time.Duration(b.config.DatabaseCleanup.CleanupIntervalHours) * time.Hour,
-			Task:     b.performDatabaseCleanup,
+			Task:     taskWithoutError(b.performDatabaseCleanup),
 		}
 	}
 
@@ -179,7 +191,7 @@ func (b *Bot) buildAllTasks() map[string]scheduledTaskDef {
 		tasks["database_backup"] = scheduledTaskDef{
 			Kind:     taskInterval,
 			Interval: time.Duration(b.config.Backup.IntervalHours) * time.Hour,
-			Task:     b.performDatabaseBackup,
+			Task:     taskWithoutError(b.performDatabaseBackup),
 		}
 	}
 
@@ -394,7 +406,7 @@ func (b *Bot) TriggerScheduledEvents() {
 }
 
 // runScheduledTask runs a task at the specified time each day.
-func (b *Bot) runScheduledTask(name string, timeStr string, task func()) {
+func (b *Bot) runScheduledTask(name string, timeStr string, task func() error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("Scheduler %s panicked: %v, restarting...", name, r)
@@ -452,7 +464,7 @@ func (b *Bot) runScheduledTask(name string, timeStr string, task func()) {
 }
 
 // runIntervalTask runs a periodic task with DB-tracked execution times.
-func (b *Bot) runIntervalTask(eventName string, interval time.Duration, task func()) {
+func (b *Bot) runIntervalTask(eventName string, interval time.Duration, task func() error) {
 	log.Printf("⏰ Interval task %s: checking last run (interval: %v)", eventName, interval)
 
 	event, err := b.db.GetScheduledEvent(eventName)
@@ -530,20 +542,31 @@ func (b *Bot) cleanupOldMessages() {
 	log.Printf("Found %d messages to delete", len(messages))
 
 	deletedCount := 0
-	for _, msg := range messages {
+	for i, msg := range messages {
+		if i > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
 		err := b.tg.DeleteMessage(msg.ChatID, msg.MessageID)
-		if err != nil {
-			log.Printf("Error deleting message %d: %v", msg.MessageID, err)
+		if err == nil || messageAlreadyDeleted(err) {
+			if err == nil {
+				deletedCount++
+			}
+			if markErr := b.db.MarkMessageDeleted(msg.MessageID, msg.ChatID); markErr != nil {
+				log.Printf("Error recording deletion of message %d in chat %d; keeping queue entry: %v", msg.MessageID, msg.ChatID, markErr)
+				continue
+			}
 		} else {
-			deletedCount++
+			log.Printf("Error deleting queued message %d in chat %d: %v", msg.MessageID, msg.ChatID, err)
+			// Telegram no longer lets bots delete messages after 48 hours.
+			if time.Since(msg.CreatedAt) < 48*time.Hour || !strings.Contains(strings.ToLower(err.Error()), "message can't be deleted") {
+				continue
+			}
 		}
 
 		err = b.db.RemoveMessageFromDeletion(msg.MessageID, msg.ChatID)
 		if err != nil {
 			log.Printf("Error removing message from deletion queue: %v", err)
 		}
-
-		time.Sleep(250 * time.Millisecond)
 	}
 
 	log.Printf("Cleanup completed: deleted %d messages", deletedCount)

@@ -202,7 +202,8 @@ async function modAction(target, type) {
  */
 async function promptDeleteUserMessages(target) {
     const i18n = Alpine.store('i18n');
-    const ans = prompt(i18n.t('mod_delmsg_prompt'), 'nope');
+    if (!confirm(i18n.t('mod_delmsg_confirm'))) return;
+    const ans = prompt(i18n.t('mod_delmsg_prompt'), '1h');
     if (ans === null) return;
     const period = ans.trim().toLowerCase();
     if (!['1h', '1d', 'all'].includes(period)) return;

@@ -60,7 +60,7 @@
 | `message_deletion.included_topics` | `MESSAGE_DELETION_INCLUDED_TOPICS` | []chat_topic | Включённые темы - Пары (чат, тема), где сообщения подлежат авто-удалению. Пусто = каждый чат модерации / любая тема. Используйте «Только основная», чтобы ограничить основной областью. |
 | `message_deletion.excluded_topics` | `MESSAGE_DELETION_EXCLUDED_TOPICS` | []chat_topic | Исключённые темы - Пары (чат, тема), переопределяющие «Включённые темы» - сообщения здесь никогда не удаляются автоматически. |
 | `message_deletion.excluded_user_ids` | `MESSAGE_DELETION_EXCLUDED_USER_IDS` | []int64 | Исключённые ID пользователей - ID пользователей, сообщения которых никогда не удаляются |
-| `message_deletion.chat_deletion_retention_hours` | `MESSAGE_DELETION_CHAT_DELETION_RETENTION_HOURS` | int | Часы хранения - Удалять сообщения старше этого количества часов (по умолч.: 3) |
+| `message_deletion.chat_deletion_retention_hours` | `MESSAGE_DELETION_CHAT_DELETION_RETENTION_HOURS` | int | Часы хранения - Удалять сообщения старше этого количества часов (по умолч.: 3). При значении больше 40 часов в журнал пишется предупреждение: из-за задержек планировщика можно пропустить 48-часовой срок удаления в Telegram. |
 | `message_deletion.cleanup_interval_hours` | `MESSAGE_DELETION_CLEANUP_INTERVAL_HOURS` | int | Интервал очистки (часы) - Как часто запускать очистку удаления (по умолч.: 3) |
 
 ## Ночной режим
@@ -305,6 +305,8 @@
 | `ai.link_summaries.light_model_threshold` | `AI_LINK_SUMMARIES_LIGHT_MODEL_THRESHOLD` | int | Порог лёгкой модели - Принудительно использовать лёгкую модель, когда текст превышает это количество символов (0 = отключено) |
 | `ai.link_summaries.excluded_domains` | `AI_LINK_SUMMARIES_EXCLUDED_DOMAINS` | []string | Исключённые домены - Домены, исключённые из резюмирования ссылок |
 | `ai.link_summaries.excluded_extensions` | `AI_LINK_SUMMARIES_EXCLUDED_EXTENSIONS` | []string | Исключённые расширения - Расширения файлов для пропуска (напр. .pdf, .doc*), поддерживает подстановку |
+| `ai.link_summaries.url_rewrite_rules` | `AI_LINK_SUMMARIES_URL_REWRITE_RULES` | []string | Правила замены URL - Введите по одному правилу regex => replacement на строку. Применяется первое включённое совпадение; если изменённый URL не сработал, используется исходная ссылка. ${1} обозначает группу захвата. Строки, начинающиеся с #, отключены. |
+| `ai.link_summaries.private_rewrite_origins` | `AI_LINK_SUMMARIES_PRIVATE_REWRITE_ORIGINS` | []string | Приватные адреса для замены URL - Укажите только доверенные адреса HTTP(S), например http://extractor:8080, без завершающего /. Пустой список оставляет приватные и loopback-адреса заблокированными. |
 | `ai.link_summaries.excluded_user_ids` | `AI_LINK_SUMMARIES_EXCLUDED_USER_IDS` | []int64 | Исключённые ID пользователей - ID пользователей, исключённых из резюмирования ссылок |
 | `ai.link_summaries.included_topics` | `AI_LINK_SUMMARIES_INCLUDED_TOPICS` | []chat_topic | Включённые темы - Пары (чат, тема), где формируются сводки ссылок. Пусто = каждый чат модерации / любая тема. |
 | `ai.link_summaries.excluded_topics` | `AI_LINK_SUMMARIES_EXCLUDED_TOPICS` | []chat_topic | Исключённые темы - Пары (чат, тема), исключённые из резюмирования ссылок. |
@@ -317,7 +319,8 @@
 | `ai.link_summaries.content_language` | `AI_LINK_SUMMARIES_CONTENT_LANGUAGE` | string | Язык контента - Ожидаемый язык содержимого ссылок |
 | `ai.link_summaries.max_extracted_content_length` | `AI_LINK_SUMMARIES_MAX_EXTRACTED_CONTENT_LENGTH` | int | Макс. длина извлечённого контента - Максимум символов для извлечения из ссылок (по умолч.: 4096) |
 | `ai.link_summaries.max_download_size_bytes` | `AI_LINK_SUMMARIES_MAX_DOWNLOAD_SIZE_BYTES` | int | Макс. размер загрузки (байт) - Максимальный размер загрузки страницы в байтах (по умолч.: 1048576 = 1 МБ) |
-| `ai.link_summaries.min_summary_length` | `AI_LINK_SUMMARIES_MIN_SUMMARY_LENGTH` | int | Мин. длина сводки - Отбрасывать ИИ-сводки короче указанного числа символов; ссылка обрабатывается как при ошибке извлечения (0 = отключено) |
+| `ai.link_summaries.min_summary_length` | `AI_LINK_SUMMARIES_MIN_SUMMARY_LENGTH` | int | Мин. длина сводки - Отбрасывать короткие сводки и пробовать следующую модель. Если после короткой сводки ни одна модель не справилась, использовать веб-поиск, если он включён (0 = отключено) |
+| `ai.link_summaries.web_search_fallback_enabled` | `AI_LINK_SUMMARIES_WEB_SEARCH_FALLBACK_ENABLED` | bool | Запасной веб-поиск - При неудачном извлечении передать URL модели с отметкой «Использовать для поиска в интернете», чтобы найти оригинал или репост. Без подтверждённого результата сводка не публикуется. URL передаётся провайдеру. По умолчанию: выкл. |
 | `ai.link_summaries.prompt.system` | `AI_LINK_SUMMARIES_PROMPT_SYSTEM` | string | Сводка по ссылке (системный) - Системный промпт для подготовки сводки по содержимому ссылок (плейсхолдеры: `{{title}}`, `{{url}}`, `{{content}}`, `{{truncated_suffix}}`) |
 | `ai.link_summaries.prompt.user` | `AI_LINK_SUMMARIES_PROMPT_USER` | string | Сводка по ссылке (пользовательский) - Пользовательский промпт для подготовки сводки по содержимому ссылок (плейсхолдеры: `{{title}}`, `{{url}}`, `{{content}}`, `{{truncated_suffix}}`) |
 

@@ -597,6 +597,26 @@ func splitListValue(s string) []string {
 
 func setSliceValue(field reflect.Value, fieldType reflect.StructField, value interface{}) string {
 	elemType := fieldType.Type.Elem()
+	if field.Type() == reflect.TypeFor[LinkRewriteRules]() {
+		switch rules := value.(type) {
+		case string:
+			field.Set(reflect.ValueOf(splitLinkRewriteRules(rules)))
+			return "ok"
+		case []interface{}:
+			var parsed LinkRewriteRules
+			for _, item := range rules {
+				rule, ok := item.(string)
+				if !ok {
+					return "expected rewrite rule strings"
+				}
+				parsed = append(parsed, rule)
+			}
+			field.Set(reflect.ValueOf(parsed))
+			return "ok"
+		default:
+			return "expected rewrite rules as an array or newline-separated text"
+		}
+	}
 
 	// Accept arrays from JSON
 	if arr, ok := value.([]interface{}); ok {

@@ -5,10 +5,12 @@ package bot
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"gennadium/internal/config"
 	"gennadium/internal/database"
+	"gennadium/internal/i18n"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -273,7 +275,8 @@ func TestGenerateWarningNotificationModerationContext(t *testing.T) {
 		{name: "light only", verdicts: moderationVerdicts{Light: "spam\nlight reason"}, want: "spam\nlight reason"},
 		{name: "full verdict", verdicts: moderationVerdicts{Light: "spam\nlight reason", Full: "spam\nfull reason"}, want: "spam\nfull reason"},
 		{name: "decision", verdicts: moderationVerdicts{Full: "spam\nfull reason", Decision: "authoritative reason"}, want: "authoritative reason"},
-		{name: "content security", verdicts: moderationVerdicts{ContentFilterDetails: "hate: high"}},
+		{name: "content security", verdicts: moderationVerdicts{ContentFilterDetails: "hate: high"}, want: "hate: high"},
+		{name: "decision with content security", verdicts: moderationVerdicts{Decision: "spam", ContentFilterDetails: "hate: high"}, want: "spam"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -291,10 +294,14 @@ func TestGenerateWarningNotificationModerationContext(t *testing.T) {
 			var request struct{ Messages []Message }
 			require.NoError(t, json.Unmarshal([]byte(rt.last().Body), &request))
 			require.Len(t, request.Messages, 2)
-			assert.Equal(t, tt.want, request.Messages[0].Content)
+			assert.True(t, strings.HasPrefix(request.Messages[0].Content, tt.want+"\n\n"))
+			assert.Contains(t, request.Messages[0].Content, "not to moderate the message again")
+			assert.Contains(t, request.Messages[0].Content, "do not overturn it")
+			assert.Contains(t, request.Messages[0].Content, "without inventing a violation")
 			if tt.verdicts.ContentFilterDetails != "" {
 				assert.Contains(t, request.Messages[1].Content, "hate: high")
 				assert.NotContains(t, rt.last().Body, "original message")
+				assert.NotContains(t, request.Messages[1].Content, i18n.Tf("ai.warn_user_message", "hate: high"))
 			} else {
 				assert.Contains(t, request.Messages[1].Content, "original message")
 			}

@@ -99,7 +99,7 @@ func toInboundMessage(m *models.Message) *telegram.Message {
 		MessageID:       m.ID,
 		Chat:            toChat(m.Chat),
 		From:            toUser(m.From),
-		Text:            m.Text,
+		Text:            messageText(m),
 		Caption:         m.Caption,
 		Date:            m.Date,
 		EditDate:        m.EditDate,

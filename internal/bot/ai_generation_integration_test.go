@@ -103,7 +103,7 @@ func TestGenerateCreativeReplyWithQuote(t *testing.T) {
 	})
 	creativeConfig(b)
 
-	out, err := b.generateCreativeReplyWithQuote("hi there", "", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("hi there", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "a witty reply", out)
 	assert.Contains(t, rt.last().Path, "/chat/completions")
@@ -117,7 +117,7 @@ func TestGenerateCreativeReplyWithQuote_LightModel(t *testing.T) {
 	b.config.AI.CreativeReplies.UseFullModel = false
 	b.config.AI.LightModel = fullModelConfigs()
 
-	out, err := b.generateCreativeReplyWithQuote("hello", "quoted", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("hello", "quoted", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "light reply", out)
 }

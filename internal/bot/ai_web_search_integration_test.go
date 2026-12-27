@@ -100,7 +100,7 @@ func TestGenerateCreativeReplyWithQuote_UsesWebSearch(t *testing.T) {
 	b.config.AI.CreativeReplies.WebSearchEnabled = true
 	b.config.AI.FullModel.Configs[0].UseForWebSearch = true
 
-	out, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Contains(t, out, "Current answer.")
 	assert.Contains(t, rt.last().Path, "/responses")
@@ -118,7 +118,7 @@ func TestGenerateCreativeReplyWithQuote_LightModelUsesWebSearch(t *testing.T) {
 	lightModel.UseForWebSearch = true
 	b.config.AI.LightModel = config.AIModelConfigs{Configs: []config.AIModelConfig{lightModel}}
 
-	_, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil)
+	_, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, rt.count())
 	assert.Contains(t, rt.last().Path, "/responses")
@@ -145,7 +145,7 @@ func TestGenerateCreativeReplyWithQuote_WebSearchModelFailover(t *testing.T) {
 	second.UseForWebSearch = true
 	b.config.AI.FullModel = config.AIModelConfigs{Configs: []config.AIModelConfig{first, second}}
 
-	out, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("what happened today?", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Contains(t, out, "Current answer.")
 	assert.Equal(t, 2, rt.count())
@@ -165,7 +165,7 @@ func TestGenerateCreativeReplyWithQuote_WebSearchFailureFallsBack(t *testing.T) 
 	b.config.AI.CreativeReplies.WebSearchEnabled = true
 	b.config.AI.FullModel.Configs[0].UseForWebSearch = true
 
-	out, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "ordinary reply", out)
 	assert.Equal(t, 2, rt.count())
@@ -179,7 +179,7 @@ func TestGenerateCreativeReplyWithQuote_WebSearchRequiresModelOptIn(t *testing.T
 	creativeConfig(b)
 	b.config.AI.CreativeReplies.WebSearchEnabled = true
 
-	out, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil)
+	out, err := b.generateCreativeReplyWithQuote("hello", "", 10, 7, -100, nil, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "ordinary reply", out)
 	require.Equal(t, 1, rt.count())
@@ -195,7 +195,7 @@ func TestGenerateCreativeReplyWithQuote_WebSearchContentFilterDoesNotFallback(t 
 	b.config.AI.CreativeReplies.WebSearchEnabled = true
 	b.config.AI.FullModel.Configs[0].UseForWebSearch = true
 
-	_, err := b.generateCreativeReplyWithQuote("blocked", "", 10, 7, -100, nil)
+	_, err := b.generateCreativeReplyWithQuote("blocked", "", 10, 7, -100, nil, 0)
 	require.Error(t, err)
 	var contentFilterErr *ContentFilterError
 	require.ErrorAs(t, err, &contentFilterErr)
@@ -210,7 +210,7 @@ func TestGenerateCreativeReplyWithQuote_WebSearchRefusalDoesNotFallback(t *testi
 	b.config.AI.CreativeReplies.WebSearchEnabled = true
 	b.config.AI.FullModel.Configs[0].UseForWebSearch = true
 
-	_, err := b.generateCreativeReplyWithQuote("blocked", "", 10, 7, -100, nil)
+	_, err := b.generateCreativeReplyWithQuote("blocked", "", 10, 7, -100, nil, 0)
 	require.Error(t, err)
 	var contentFilterErr *ContentFilterError
 	require.ErrorAs(t, err, &contentFilterErr)

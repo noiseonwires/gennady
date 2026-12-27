@@ -155,8 +155,12 @@ func applyIndexedStructSliceEnv(sliceVal reflect.Value, prefix string) {
 	}
 }
 
-// setSliceFromEnv parses a comma-separated env var value into a typed slice.
+// setSliceFromEnv parses an env var into a typed slice.
 func setSliceFromEnv(field reflect.Value, elemType reflect.Type, val string) {
+	if field.Type() == reflect.TypeFor[LinkRewriteRules]() {
+		field.Set(reflect.ValueOf(splitLinkRewriteRules(val)))
+		return
+	}
 	parts := strings.Split(val, ",")
 	switch elemType.Kind() {
 	case reflect.Int:
@@ -183,4 +187,14 @@ func setSliceFromEnv(field reflect.Value, elemType reflect.Type, val string) {
 		field.Set(slice)
 	}
 	// Complex element types (structs) are silently skipped
+}
+
+func splitLinkRewriteRules(value string) LinkRewriteRules {
+	var rules LinkRewriteRules
+	for _, line := range strings.Split(value, "\n") {
+		if rule := strings.TrimSpace(line); rule != "" {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
 }

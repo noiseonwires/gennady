@@ -3,6 +3,8 @@
 package bot
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -253,6 +255,15 @@ func (b *Bot) handleCommand(message *tgbotapi.Message) {
 func (b *Bot) handleCreativeFollowUp(message *tgbotapi.Message) {
 	log.Printf("User %d triggered creative reply (reply or mention)", message.From.ID)
 
+	deleted, _, _, err := b.db.GetMessageModerationMarks(message.Chat.ID, message.MessageID)
+	if err != nil {
+		log.Printf("Error checking if creative-reply trigger %d was deleted: %v", message.MessageID, err)
+		return
+	}
+	if deleted {
+		return
+	}
+
 	if b.config.AI.CreativeReplies.FollowUpOnlySameUser && message.ReplyToMessage != nil {
 		botMsgID := message.ReplyToMessage.MessageID
 		if !b.isBotReplyToUser(botMsgID, message.Chat.ID, int64(message.From.ID)) {
@@ -300,8 +311,15 @@ func (b *Bot) handleCreativeFollowUp(message *tgbotapi.Message) {
 		replyToText = &message.ReplyToMessage.Text
 	}
 
+	threadRootID, err := b.creativeDiscussionThreadRoot(message)
+	if err != nil {
+		log.Printf("Cannot resolve discussion thread for creative reply to message %d: %v", message.MessageID, err)
+		b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.CreativeReplyError)
+		return
+	}
+
 	var reaction string
-	reply, err := b.generateCreativeReplyWithQuote(messageText, quotedText, message.MessageID, int64(message.From.ID), message.Chat.ID, replyToText)
+	reply, err := b.generateCreativeReplyWithQuote(messageText, quotedText, message.MessageID, int64(message.From.ID), message.Chat.ID, replyToText, threadRootID)
 	if err != nil {
 		if strings.Contains(err.Error(), "content_filter") {
 			log.Printf("⚠️ Content filter triggered during follow-up reply generation - treating as inappropriate content")
@@ -329,6 +347,37 @@ func (b *Bot) handleCreativeFollowUp(message *tgbotapi.Message) {
 	}
 
 	log.Printf("Sent creative follow-up reply and stored in database for future reply chains")
+}
+
+func (b *Bot) creativeDiscussionThreadRoot(message *tgbotapi.Message) (int, error) {
+	if message.Chat.IsForum || !b.config.AI.CreativeReplies.IsContextOnlyCurrentTopic() {
+		return 0, nil
+	}
+	if message.MessageThreadID != 0 {
+		return message.MessageThreadID, nil
+	}
+	if message.ReplyToMessage == nil {
+		return 0, nil
+	}
+	id := message.ReplyToMessage.MessageID
+	seen := map[int]bool{message.MessageID: true}
+	for {
+		if seen[id] {
+			return 0, fmt.Errorf("cycle in reply chain at message %d", id)
+		}
+		seen[id] = true
+		parent, err := b.db.GetMessageInfo(id, message.Chat.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return id, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if parent.ReplyToMessageID == nil {
+			return id, nil
+		}
+		id = *parent.ReplyToMessageID
+	}
 }
 
 // extractQuotedText extracts quoted text from a message (text within blockquote entities).

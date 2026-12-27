@@ -341,7 +341,6 @@ func New(cfg *config.Config, db *database.DB) (*Bot, error) {
 				ID:        me.ID,
 				IsBot:     me.IsBot,
 				FirstName: me.FirstName,
-				LastName:  me.LastName,
 				Username:  me.Username,
 			}
 		} else {

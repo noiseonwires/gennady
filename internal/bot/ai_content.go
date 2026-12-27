@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 )
 
 var linkOnlyRegex = regexp.MustCompile(`(?i)^(https?://|www\.)\S+$`)
+var errLinkSummaryTooShort = errors.New("link summary too short")
 
 // generateMessageSummary generates a short summary for long messages in moderation chat.
 // lengthText is the original user-authored text when message.Text contains
@@ -98,8 +100,8 @@ func (b *Bot) generateMessageSummary(message *tgbotapi.Message, lengthText ...st
 }
 
 // generateCreativeReplyWithQuote generates a creative reply with optional quoted text context.
-func (b *Bot) generateCreativeReplyWithQuote(messageText string, quotedText string, messageID int, userID int64, chatID int64, replyToText *string) (string, error) {
-	context := b.buildCreativeReplyContext(messageText, messageID, userID, chatID, replyToText)
+func (b *Bot) generateCreativeReplyWithQuote(messageText string, quotedText string, messageID int, userID int64, chatID int64, replyToText *string, threadRootID int) (string, error) {
+	context := b.buildCreativeReplyContext(messageText, messageID, userID, chatID, replyToText, threadRootID)
 	reputationGrade, reputationScore := b.reputationPromptValues(userID, chatID)
 
 	var userPromptText string
@@ -132,7 +134,7 @@ func (b *Bot) generateCreativeReplyWithQuote(messageText string, quotedText stri
 		models = b.config.AI.FullModel
 	}
 	if b.config.AI.CreativeReplies.MessageToolsEnabled || b.config.AI.CreativeReplies.ReputationToolEnabled {
-		scope := b.creativeMessageToolScope(messageID, chatID)
+		scope := b.creativeMessageToolScope(messageID, chatID, threadRootID)
 		if b.config.AI.CreativeReplies.MessageToolsEnabled && scope.TopicOnly && !scope.TopicResolved {
 			log.Printf("Creative-reply message tools skipped: current topic could not be resolved")
 		}
@@ -165,10 +167,13 @@ func (b *Bot) generateCreativeReplyWithQuote(messageText string, quotedText stri
 }
 
 // buildCreativeReplyContext builds context for creative replies using reply chains or recent messages.
-func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userID int64, chatID int64, replyToText *string) string {
+func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userID int64, chatID int64, replyToText *string, threadRootID int) string {
 	var contextBuilder strings.Builder
 	var topicID *int
-	if b.config.AI.CreativeReplies.IsContextOnlyCurrentTopic() {
+	var threadID *int
+	if b.config.AI.CreativeReplies.IsContextOnlyCurrentTopic() && threadRootID != 0 {
+		threadID = &threadRootID
+	} else if b.config.AI.CreativeReplies.IsContextOnlyCurrentTopic() {
 		messageInfo, err := b.db.GetMessageInfo(messageID, chatID)
 		if err != nil || messageInfo == nil {
 			log.Printf("Cannot resolve topic for creative-reply context from message %d: %v", messageID, err)
@@ -179,13 +184,24 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 	}
 
 	var chainEntries []database.MessageInfo
-	if replyToText != nil && *replyToText != "" {
+	if threadID != nil || (replyToText != nil && *replyToText != "") {
 		depth := b.config.AI.CreativeReplies.ReplyChainDepth
 		if depth <= 0 {
 			depth = 5
 		}
 		var replyChain []string
-		replyChain, chainEntries = b.buildReplyChainFromMessageID(messageID, chatID, topicID, depth)
+		inThread := true
+		if threadID != nil {
+			var err error
+			inThread, err = b.db.IsMessageInThread(chatID, *threadID, messageID)
+			if err != nil {
+				log.Printf("Cannot verify creative-reply message %d in thread %d: %v", messageID, *threadID, err)
+				return ""
+			}
+		}
+		if inThread {
+			replyChain, chainEntries = b.buildReplyChainFromMessageID(messageID, chatID, topicID, threadID, depth)
+		}
 
 		if len(replyChain) > 1 {
 			contextBuilder.WriteString(i18n.T("ai.context_reply_chain"))
@@ -195,7 +211,7 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 		}
 	}
 
-	if adjacent := b.buildAdjacentParticipantMessages(chainEntries, chatID, topicID); len(adjacent) > 0 {
+	if adjacent := b.buildAdjacentParticipantMessages(chainEntries, chatID, topicID, threadID); len(adjacent) > 0 {
 		contextBuilder.WriteString(i18n.T("ai.context_adjacent_messages"))
 		for i, msg := range adjacent {
 			contextBuilder.WriteString(fmt.Sprintf("%d. %s\n", i+1, msg))
@@ -204,7 +220,9 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 
 	var recentMessages []string
 	var err error
-	if topicID != nil {
+	if threadID != nil {
+		recentMessages, err = b.db.GetRecentMessagesWithUsernamesInThread(chatID, *threadID, 3, 0)
+	} else if topicID != nil {
 		recentMessages, err = b.db.GetRecentMessagesWithUsernamesInTopic(chatID, *topicID, 3, 0)
 	} else {
 		recentMessages, err = b.db.GetRecentMessagesWithUsernames(chatID, 3, 0)
@@ -225,7 +243,9 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 	}
 
 	var userMessages []string
-	if topicID != nil {
+	if threadID != nil {
+		userMessages, err = b.db.GetRecentUserMessagesInThread(userID, chatID, *threadID, 5, 3)
+	} else if topicID != nil {
 		userMessages, err = b.db.GetRecentUserMessagesInTopic(userID, chatID, *topicID, 5, 3)
 	} else {
 		userMessages, err = b.db.GetRecentUserMessages(userID, chatID, 5, 3)
@@ -235,6 +255,9 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 		for i, msg := range userMessages {
 			contextBuilder.WriteString(fmt.Sprintf("%d. %s\n", i+1, msg))
 		}
+		if err != nil {
+			log.Printf("Error fetching user messages for context: %v", err)
+		}
 	}
 
 	return contextBuilder.String()
@@ -242,7 +265,7 @@ func (b *Bot) buildCreativeReplyContext(messageText string, messageID int, userI
 
 // buildReplyChainFromMessageID builds a chain of reply messages starting from a specific message ID.
 // Returns the formatted strings (oldest to newest) and the corresponding raw message entries.
-func (b *Bot) buildReplyChainFromMessageID(messageID int, chatID int64, topicID *int, maxMessages int) ([]string, []database.MessageInfo) {
+func (b *Bot) buildReplyChainFromMessageID(messageID int, chatID int64, topicID, threadID *int, maxMessages int) ([]string, []database.MessageInfo) {
 	var chain []string
 	var entries []database.MessageInfo
 	currentMessageID := &messageID
@@ -255,10 +278,19 @@ func (b *Bot) buildReplyChainFromMessageID(messageID int, chatID int64, topicID 
 	botUserID := b.botSelf.ID
 	botMessageCount := 0
 	maxBotMessages := maxMessages / 2
+	seen := make(map[int]bool)
 
 	for len(chain) < maxMessages && currentMessageID != nil {
+		if seen[*currentMessageID] {
+			break
+		}
+		seen[*currentMessageID] = true
 		messageInfo, err := b.db.GetMessageInfo(*currentMessageID, chatID)
 		if err != nil {
+			if threadID != nil {
+				log.Printf("Message %d not found in discussion thread; stopping reply chain: %v", *currentMessageID, err)
+				break
+			}
 			log.Printf("Message %d not in database, trying previous message %d", *currentMessageID, *currentMessageID-1)
 
 			prevMessageID := *currentMessageID - 1
@@ -282,34 +314,44 @@ func (b *Bot) buildReplyChainFromMessageID(messageID int, chatID int64, topicID 
 			break
 		}
 
-		if messageInfo.Text != "" || messageInfo.ExtraInfo != "" {
+		deleted, warned, muted, err := b.db.GetMessageModerationMarks(chatID, messageInfo.MessageID)
+		if err != nil {
+			log.Printf("Error fetching moderation marks for message %d in chat %d: %v", messageInfo.MessageID, chatID, err)
+			break
+		}
+		if !deleted && (messageInfo.Text != "" || messageInfo.ExtraInfo != "") {
 			log.Printf("Adding message %d to reply chain: text=%d chars, extra_info=%d chars, from_bot=%v",
 				messageInfo.MessageID, len(messageInfo.Text), len(messageInfo.ExtraInfo), isFromBot)
 			messageText := formatMessageForContext(*messageInfo)
-			messageText += b.moderationMarksForMessage(chatID, messageInfo.MessageID)
+			messageText += database.FormatAIModerationMarks(warned, muted, messageInfo.ModerationReason)
 
-			if messageInfo.ReplyToMessageID != nil {
+			if messageInfo.ReplyToMessageID != nil && (threadID == nil || messageInfo.MessageID != *threadID) {
 				isConsecutive := *messageInfo.ReplyToMessageID == messageInfo.MessageID-1
 				isSameAsLastShown := lastShownReplyTo != nil && *lastShownReplyTo == *messageInfo.ReplyToMessageID
 
 				if !isConsecutive && !isSameAsLastShown {
+					replyDeleted, replyWarned, replyMuted, markErr := b.db.GetMessageModerationMarks(chatID, *messageInfo.ReplyToMessageID)
+					if markErr != nil {
+						log.Printf("Error checking reply target %d in chat %d for creative context: %v", *messageInfo.ReplyToMessageID, chatID, markErr)
+					}
 					// Prefer the precise span the user highlighted when replying:
 					// it's the exact fragment of the parent they responded to, so
-					// it's both more accurate context and avoids a DB lookup.
-					if q := strings.TrimSpace(messageInfo.QuoteText); q != "" {
-						messageText = i18n.Tf("ai.reply_to", "", q, messageText)
-						lastShownReplyTo = messageInfo.ReplyToMessageID
-					} else if replyTarget, err := b.db.GetMessageInfo(*messageInfo.ReplyToMessageID, chatID); err == nil && (topicID == nil || replyTarget.MessageThreadID == *topicID) {
-						replyContent := formatReplyContextContent(replyTarget.Text, replyTarget.ExtraInfo)
-						if replyContent != "" {
-							replyTargetIsOld := replyTarget.Timestamp.Before(ageCutoff)
-
-							if replyTargetIsOld {
-								messageText = i18n.Tf("ai.reply_to", replyTarget.Username, replyContent, messageText)
-							} else {
-								replyPreview := b.truncateTextForReplyPreview(replyContent, 50)
-								messageText = i18n.Tf("ai.reply_to", replyTarget.Username, replyPreview, messageText)
+					// it's more accurate context than the full parent.
+					if markErr == nil && !replyDeleted {
+						replyContent, replyUsername, reason := strings.TrimSpace(messageInfo.QuoteText), "", ""
+						if target, err := b.db.GetMessageInfo(*messageInfo.ReplyToMessageID, chatID); err == nil && (topicID == nil || target.MessageThreadID == *topicID) {
+							reason = target.ModerationReason
+							if replyContent == "" {
+								replyUsername = target.Username
+								replyContent = formatReplyContextContent(target.Text, target.ExtraInfo)
+								if !target.Timestamp.Before(ageCutoff) {
+									replyContent = b.truncateTextForReplyPreview(replyContent, 50)
+								}
 							}
+						}
+						if replyContent != "" {
+							replyContent += database.FormatAIModerationMarks(replyWarned, replyMuted, reason)
+							messageText = i18n.Tf("ai.reply_to", replyUsername, replyContent, messageText)
 							lastShownReplyTo = messageInfo.ReplyToMessageID
 						}
 					}
@@ -326,11 +368,14 @@ func (b *Bot) buildReplyChainFromMessageID(messageID int, chatID int64, topicID 
 					break
 				}
 			}
-		} else {
+		} else if !deleted {
 			log.Printf("Message %d skipped from reply chain: empty text and extra_info (username: %s)",
 				messageInfo.MessageID, messageInfo.Username)
 		}
 
+		if threadID != nil && messageInfo.MessageID == *threadID {
+			break
+		}
 		currentMessageID = messageInfo.ReplyToMessageID
 	}
 
@@ -352,39 +397,10 @@ func formatMessageForContext(msg database.MessageInfo) string {
 	return base + formatReactionsForContext(msg.Reactions)
 }
 
-// moderationMarksForMessage returns an inline tag like " [message deleted, author
-// muted]" noting moderation actions taken against a chain message: deletion of
-// the message itself (auto-moderation, admin/WebUI single delete, or the
-// post-mute bulk purge) and any warn/mute imposed on its author for it. Returns
-// "" when nothing applies. Surfaced in creative-reply context so the model knows
-// when a message was removed or its author sanctioned.
-func (b *Bot) moderationMarksForMessage(chatID int64, messageID int) string {
-	deleted, warned, muted, err := b.db.GetMessageModerationMarks(chatID, messageID)
-	if err != nil {
-		log.Printf("Error fetching moderation marks for message %d in chat %d: %v", messageID, chatID, err)
-		return ""
-	}
-
-	var marks []string
-	if deleted {
-		marks = append(marks, i18n.T("ai.mark_deleted"))
-	}
-	if warned {
-		marks = append(marks, i18n.T("ai.mark_warned"))
-	}
-	if muted {
-		marks = append(marks, i18n.T("ai.mark_muted"))
-	}
-	if len(marks) == 0 {
-		return ""
-	}
-	return " [" + strings.Join(marks, ", ") + "]"
-}
-
 // buildAdjacentParticipantMessages returns formatted messages from chain participants
 // that lie within a configurable message-ID window around the chain entries, excluding
 // the chain itself and the bot.
-func (b *Bot) buildAdjacentParticipantMessages(chain []database.MessageInfo, chatID int64, topicID *int) []string {
+func (b *Bot) buildAdjacentParticipantMessages(chain []database.MessageInfo, chatID int64, topicID, threadID *int) []string {
 	window := b.config.AI.CreativeReplies.ReplyChainAdjacentWindow
 	if window <= 0 || len(chain) == 0 {
 		return nil
@@ -432,7 +448,9 @@ func (b *Bot) buildAdjacentParticipantMessages(chain []database.MessageInfo, cha
 
 	var adjacent []database.MessageInfo
 	var err error
-	if topicID != nil {
+	if threadID != nil {
+		adjacent, err = b.db.GetMessagesByUsersInRangeInThread(chatID, *threadID, userIDs, minID-window, maxID+window, excludeIDs, since, limit)
+	} else if topicID != nil {
 		adjacent, err = b.db.GetMessagesByUsersInRangeInTopic(chatID, *topicID, userIDs, minID-window, maxID+window, excludeIDs, since, limit)
 	} else {
 		adjacent, err = b.db.GetMessagesByUsersInRange(chatID, userIDs, minID-window, maxID+window, excludeIDs, since, limit)
@@ -447,7 +465,12 @@ func (b *Bot) buildAdjacentParticipantMessages(chain []database.MessageInfo, cha
 
 	result := make([]string, 0, len(adjacent))
 	for _, m := range adjacent {
-		result = append(result, formatMessageForContext(m))
+		deleted, warned, muted, err := b.db.GetMessageModerationMarks(chatID, m.MessageID)
+		if err != nil {
+			log.Printf("Error fetching moderation marks for adjacent message %d in chat %d: %v", m.MessageID, chatID, err)
+		} else if !deleted {
+			result = append(result, formatMessageForContext(m)+database.FormatAIModerationMarks(warned, muted, m.ModerationReason))
+		}
 	}
 	return result
 }
@@ -615,10 +638,15 @@ func (b *Bot) generateLinkContentSummary(content, title, targetURL string) (stri
 		"truncated_suffix": truncatedSuffix,
 	}
 	systemPrompt := applyReplacements(b.config.AI.LinkSummaries.Prompt.System, replacements)
+	if strings.HasPrefix(content, youtubeMetadataPrefix) {
+		systemPrompt = strings.TrimSpace(systemPrompt + "\n\nOnly YouTube metadata is available. Report the title and channel when available. Do not infer the video's contents or present this as a transcript summary.")
+	}
 	prompt := applyReplacements(b.config.AI.LinkSummaries.Prompt.User, replacements)
 
 	b.dumpPromptToLog("link_summary", systemPrompt, prompt)
 
+	minLen := b.config.AI.LinkSummaries.MinSummaryLength
+	var shortSummaryErr error
 	for i := 0; i < modelConfigs.Count(); i++ {
 		modelConfig := modelConfigs.Get(i)
 		log.Printf("Trying to generate link summary with %s model %d/%d: %s", modelType, i+1, modelConfigs.Count(), modelConfig.DeploymentName)
@@ -629,9 +657,18 @@ func (b *Bot) generateLinkContentSummary(content, title, targetURL string) (stri
 			continue
 		}
 
+		if summaryLen := utf8.RuneCountInString(strings.TrimSpace(summary)); minLen > 0 && summaryLen < minLen {
+			shortSummaryErr = fmt.Errorf("%w (%d < %d chars)", errLinkSummaryTooShort, summaryLen, minLen)
+			log.Printf("Rejected link summary from model %s for %s: %v", modelConfig.DeploymentName, targetURL, shortSummaryErr)
+			continue
+		}
+
 		return summary, nil
 	}
 
+	if shortSummaryErr != nil {
+		return "", fmt.Errorf("no usable link summary from %s models: %w", modelType, shortSummaryErr)
+	}
 	return "", fmt.Errorf("all %s models failed to generate link summary", modelType)
 }
 
@@ -698,7 +735,7 @@ func (b *Bot) creativeReply(message *tgbotapi.Message, enhancedMessage *tgbotapi
 	// For a complaint, handleBotMention already ran cross-model re-moderation on
 	// the reported message synchronously (in handleReplyModerationTrigger) before
 	// this goroutine was launched. The reply-chain context built below therefore
-	// already reflects any resulting moderation marks (deleted / warned / muted),
+	// excludes deleted messages and reflects any resulting warning or mute,
 	// so we go on to generate the creative reply with those results in context.
 
 	b.handleCreativeFollowUp(enhancedMessage)
@@ -733,6 +770,33 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 
 	var extractedParts []string
 	summariesPosted := false
+	recoverLink := func(targetURL, title string) string {
+		if !b.config.AI.LinkSummaries.WebSearchFallbackEnabled {
+			return ""
+		}
+		parsed, err := url.Parse(targetURL)
+		if err != nil {
+			log.Printf("Skipping link-summary web search for invalid URL: %v", err)
+			return ""
+		}
+		if parsed.User != nil || b.isDomainExcluded(parsed.Hostname()) || b.isExtensionExcluded(targetURL) {
+			return ""
+		}
+		publicURL, err := b.validateLinkTargetURL(targetURL)
+		if err != nil {
+			log.Printf("Skipping link-summary web search: %v", err)
+			return ""
+		}
+		summary, err := b.searchForLinkSummary(publicURL)
+		if err != nil {
+			log.Printf("Link-summary web search fallback failed: %v", err)
+		}
+		if summary != "" {
+			b.postLinkSummary(message, targetURL, summary, title)
+			summariesPosted = true
+		}
+		return summary
+	}
 
 	telegramMatches := publicMessageLinkRegex.FindAllStringSubmatch(messageText, -1)
 	for _, match := range telegramMatches {
@@ -749,7 +813,14 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 		content, err := b.fetchTelegramPostContent(channelUsername, messageIDStr)
 		if err != nil {
 			log.Printf("Failed to fetch Telegram post content: %v", err)
-			continue
+		}
+		if err != nil || strings.TrimSpace(content) == "" {
+			summary := recoverLink(fmt.Sprintf("https://t.me/%s/%s", channelUsername, messageIDStr), "")
+			if summary == "" {
+				continue
+			}
+			extractedParts = append(extractedParts, fmt.Sprintf("[Telegram @%s/%s]: %s", channelUsername, messageIDStr, summary))
+			break
 		}
 
 		if content != "" {
@@ -757,7 +828,16 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 
 			if charCount > b.config.AI.LinkSummaries.MaxExtractedContentLength {
 				log.Printf("Telegram link content is too long (%d chars), generating summary", charCount)
-				summary, err := b.generateLinkContentSummary(content, fmt.Sprintf("Telegram @%s/%s", channelUsername, messageIDStr), fmt.Sprintf("https://t.me/%s/%s", channelUsername, messageIDStr))
+				targetURL := fmt.Sprintf("https://t.me/%s/%s", channelUsername, messageIDStr)
+				title := fmt.Sprintf("Telegram @%s/%s", channelUsername, messageIDStr)
+				summary, err := b.generateLinkContentSummary(content, title, targetURL)
+				if errors.Is(err, errLinkSummaryTooShort) {
+					log.Printf("No usable Telegram link summary for %s: %v", targetURL, err)
+					if summary := recoverLink(targetURL, ""); summary != "" {
+						extractedParts = append(extractedParts, fmt.Sprintf("[Telegram @%s/%s]: %s", channelUsername, messageIDStr, summary))
+					}
+					break
+				}
 				if err != nil {
 					log.Printf("Failed to summarize Telegram link content, using truncated: %v", err)
 					runes := []rune(content)
@@ -766,15 +846,10 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 					}
 				} else {
 					summaryLen := utf8.RuneCountInString(summary)
-					minLen := b.config.AI.LinkSummaries.MinSummaryLength
-					if minLen > 0 && summaryLen < minLen {
-						log.Printf("Telegram link summary too short (%d < %d chars), treating as extraction failure: @%s/%s", summaryLen, minLen, channelUsername, messageIDStr)
-						break
-					}
 					content = summary
 					log.Printf("Summarized Telegram link content (%d chars -> %d chars)", charCount, summaryLen)
 
-					b.postLinkSummary(message, fmt.Sprintf("https://t.me/%s/%s", channelUsername, messageIDStr), summary, fmt.Sprintf("Telegram @%s/%s", channelUsername, messageIDStr))
+					b.postLinkSummary(message, targetURL, summary, title)
 					summariesPosted = true
 				}
 			}
@@ -813,14 +888,17 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 		b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.ExtractingLink)
 
 		content, title, language, err := b.fetchAndExtractLinkContent(targetURL)
-		if err != nil {
-			log.Printf("Failed to fetch/extract link content: %v", err)
-			b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.ExtractLinkFailed)
-			continue
-		}
-
-		if content == "" {
-			log.Printf("No content extracted from link: %s", targetURL)
+		if err != nil || strings.TrimSpace(content) == "" {
+			if err != nil {
+				log.Printf("Failed to fetch/extract link content: %v", err)
+			} else {
+				log.Printf("No content extracted from link: %s", targetURL)
+			}
+			if summary := recoverLink(targetURL, title); summary != "" {
+				extractedParts = append(extractedParts, fmt.Sprintf("[External link %s]:\nContent: %s", targetURL, summary))
+				b.clearMessageReaction(message.Chat.ID, message.MessageID)
+				break
+			}
 			b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.ExtractLinkFailed)
 			continue
 		}
@@ -845,7 +923,15 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 		}
 
 		summary, err := b.generateLinkContentSummary(content, title, targetURL)
-		if err != nil {
+		switch {
+		case errors.Is(err, errLinkSummaryTooShort):
+			log.Printf("No usable external link summary for %s: %v", targetURL, err)
+			if summary = recoverLink(targetURL, title); summary == "" {
+				b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.ExtractLinkFailed)
+				continue
+			}
+			b.clearMessageReaction(message.Chat.ID, message.MessageID)
+		case err != nil:
 			log.Printf("Failed to summarize external link content: %v", err)
 			charCount := utf8.RuneCountInString(content)
 			if charCount > b.config.AI.LinkSummaries.MaxExtractedContentLength {
@@ -853,19 +939,11 @@ func (b *Bot) extractAndStoreLinksContent(message *tgbotapi.Message) bool {
 				content = string(runes[:b.config.AI.LinkSummaries.MaxExtractedContentLength]) + "... [truncated]"
 			}
 			summary = content
-		} else {
+		default:
 			summaryLen := utf8.RuneCountInString(summary)
-			minLen := b.config.AI.LinkSummaries.MinSummaryLength
-			if minLen > 0 && summaryLen < minLen {
-				log.Printf("External link summary too short (%d < %d chars), treating as extraction failure: %s", summaryLen, minLen, targetURL)
-				b.setMessageReaction(message.Chat.ID, message.MessageID, b.config.Reactions.ExtractLinkFailed)
-				continue
-			}
 			log.Printf("Summarized external link content (length: %d chars -> %d chars, title: %s)", utf8.RuneCountInString(content), summaryLen, title)
-			if b.config.AI.Enabled && b.config.AI.LinkSummaries.Enabled {
-				b.postLinkSummary(message, targetURL, summary, title)
-				summariesPosted = true
-			}
+			b.postLinkSummary(message, targetURL, summary, title)
+			summariesPosted = true
 			b.clearMessageReaction(message.Chat.ID, message.MessageID)
 		}
 

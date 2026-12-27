@@ -60,7 +60,7 @@ This file is auto-generated. Do not edit manually.
 | `message_deletion.included_topics` | `MESSAGE_DELETION_INCLUDED_TOPICS` | []chat_topic | Included Topics - (chat, topic) pairs where messages are eligible for auto-deletion. Empty = every moderation chat / any topic. Use 'Main only' to limit to the main area. |
 | `message_deletion.excluded_topics` | `MESSAGE_DELETION_EXCLUDED_TOPICS` | []chat_topic | Excluded Topics - (chat, topic) pairs that override Included Topics - messages here are never auto-deleted. |
 | `message_deletion.excluded_user_ids` | `MESSAGE_DELETION_EXCLUDED_USER_IDS` | []int64 | Excluded User IDs - User IDs whose messages are never deleted |
-| `message_deletion.chat_deletion_retention_hours` | `MESSAGE_DELETION_CHAT_DELETION_RETENTION_HOURS` | int | Retention Hours - Delete messages older than this many hours (default: 3) |
+| `message_deletion.chat_deletion_retention_hours` | `MESSAGE_DELETION_CHAT_DELETION_RETENTION_HOURS` | int | Retention Hours - Delete messages older than this many hours (default: 3). Values over 40 hours log a warning: scheduler delays can push deletion past Telegram's 48-hour deadline. |
 | `message_deletion.cleanup_interval_hours` | `MESSAGE_DELETION_CLEANUP_INTERVAL_HOURS` | int | Cleanup Interval Hours - How often to run the deletion cleanup (default: 3) |
 
 ## Night Mode
@@ -305,6 +305,8 @@ This file is auto-generated. Do not edit manually.
 | `ai.link_summaries.light_model_threshold` | `AI_LINK_SUMMARIES_LIGHT_MODEL_THRESHOLD` | int | Light Model Threshold - Force light model when text exceeds this character count (0 = disabled) |
 | `ai.link_summaries.excluded_domains` | `AI_LINK_SUMMARIES_EXCLUDED_DOMAINS` | []string | Excluded Domains - Domains excluded from link summarization |
 | `ai.link_summaries.excluded_extensions` | `AI_LINK_SUMMARIES_EXCLUDED_EXTENSIONS` | []string | Excluded Extensions - File extensions to skip (e.g. .pdf, .doc*), supports wildcards |
+| `ai.link_summaries.url_rewrite_rules` | `AI_LINK_SUMMARIES_URL_REWRITE_RULES` | []string | URL Rewrite Rules - Enter one regex => replacement rule per line. The first enabled match wins; if the rewritten URL fails, the original link is used. Use ${1} for capture groups. Lines starting with # are disabled. |
+| `ai.link_summaries.private_rewrite_origins` | `AI_LINK_SUMMARIES_PRIVATE_REWRITE_ORIGINS` | []string | Private Rewrite Origins - Allow only trusted HTTP(S) origins for rewritten links, e.g. http://extractor:8080. No trailing slash. Empty keeps private and loopback targets blocked. |
 | `ai.link_summaries.excluded_user_ids` | `AI_LINK_SUMMARIES_EXCLUDED_USER_IDS` | []int64 | Excluded User IDs - User IDs excluded from link summarization |
 | `ai.link_summaries.included_topics` | `AI_LINK_SUMMARIES_INCLUDED_TOPICS` | []chat_topic | Included Topics - (chat, topic) pairs where link summaries are generated. Empty = every moderation chat / any topic. |
 | `ai.link_summaries.excluded_topics` | `AI_LINK_SUMMARIES_EXCLUDED_TOPICS` | []chat_topic | Excluded Topics - (chat, topic) pairs excluded from link summarization. |
@@ -317,7 +319,8 @@ This file is auto-generated. Do not edit manually.
 | `ai.link_summaries.content_language` | `AI_LINK_SUMMARIES_CONTENT_LANGUAGE` | string | Content Language - Expected language of link content |
 | `ai.link_summaries.max_extracted_content_length` | `AI_LINK_SUMMARIES_MAX_EXTRACTED_CONTENT_LENGTH` | int | Max Extracted Content Length - Maximum characters to extract from links (default: 4096) |
 | `ai.link_summaries.max_download_size_bytes` | `AI_LINK_SUMMARIES_MAX_DOWNLOAD_SIZE_BYTES` | int | Max Download Size (bytes) - Maximum page download size in bytes (default: 1048576 = 1 MB) |
-| `ai.link_summaries.min_summary_length` | `AI_LINK_SUMMARIES_MIN_SUMMARY_LENGTH` | int | Min Summary Length - Discard AI summaries shorter than this many characters; the link is then treated as if extraction failed (0 = disabled) |
+| `ai.link_summaries.min_summary_length` | `AI_LINK_SUMMARIES_MIN_SUMMARY_LENGTH` | int | Min Summary Length - Reject AI summaries shorter than this many characters and try the next model. If no model succeeds after a short summary, use web-search recovery if enabled (0 = disabled) |
+| `ai.link_summaries.web_search_fallback_enabled` | `AI_LINK_SUMMARIES_WEB_SEARCH_FALLBACK_ENABLED` | bool | Web Search Fallback - After extraction fails, send the URL to a model marked 'Use for Web Search' to find the original or a repost. No verified result means no summary. URLs are shared with the provider. Default: off. |
 | `ai.link_summaries.prompt.system` | `AI_LINK_SUMMARIES_PROMPT_SYSTEM` | string | Link Summary (System) - System prompt for link content summarization (placeholders: `{{title}}`, `{{url}}`, `{{content}}`, `{{truncated_suffix}}`) |
 | `ai.link_summaries.prompt.user` | `AI_LINK_SUMMARIES_PROMPT_USER` | string | Link Summary (User) - User prompt for link content summarization (placeholders: `{{title}}`, `{{url}}`, `{{content}}`, `{{truncated_suffix}}`) |
 

@@ -5,8 +5,11 @@ package database
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"gennadium/internal/config"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,6 +77,33 @@ func TestSchemaVersionUpgrade(t *testing.T) {
 	version, err := db.getSchemaVersion()
 	require.NoError(t, err)
 	assert.Equal(t, currentSchemaVersion, version)
+}
+
+func TestSchemaUpgradeSeedsDisabledLinkRewriteRulesOnlyWhenAbsent(t *testing.T) {
+	const key = "ai.link_summaries.url_rewrite_rules"
+	db := newTestDB(t)
+	require.NoError(t, db.setSchemaVersion(3))
+	require.NoError(t, db.createTables())
+	all, err := db.GetAllConfigValues()
+	require.NoError(t, err)
+	assert.Empty(t, all, "an empty config must still be seeded from config.example.yaml")
+
+	require.NoError(t, db.SetConfigValue("ai.enabled", "true"))
+	require.NoError(t, db.setSchemaVersion(3))
+	require.NoError(t, db.createTables())
+	seeded, err := db.GetConfigValue(key)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Join(config.DefaultLinkRewriteRules, "\n"), seeded)
+	for _, rule := range config.DefaultLinkRewriteRules {
+		assert.True(t, config.IsDisabledLinkRewriteRule(rule))
+	}
+
+	require.NoError(t, db.SetConfigValue(key, ""))
+	require.NoError(t, db.setSchemaVersion(3))
+	require.NoError(t, db.createTables())
+	kept, err := db.GetConfigValue(key)
+	require.NoError(t, err)
+	assert.Empty(t, kept, "an operator's existing value must not be overwritten")
 }
 
 func TestCreativeReplyRateLimitExemptionUpgradesVersionTwoDatabase(t *testing.T) {

@@ -153,7 +153,7 @@ func TestCreativeMessageToolScope_UsesStoredTopicAndConfiguredLimit(t *testing.T
 	b.config.AI.CreativeReplies.ContextOnlyCurrentTopic = &enabled
 	storeMessageToolTestMessage(t, b, 20, -100, 7, "alice", "current", 77, time.Now())
 
-	scope := b.creativeMessageToolScope(20, -100)
+	scope := b.creativeMessageToolScope(20, -100, 0)
 	assert.Equal(t, int64(-100), scope.ChatID)
 	assert.Equal(t, 77, scope.TopicID)
 	assert.True(t, scope.TopicOnly)
@@ -197,4 +197,39 @@ func TestExecuteMessageHistoryTool_RejectsInvalidTimeRange(t *testing.T) {
 		messageToolScope{ChatID: -100, MaxLimit: 10},
 	)
 	assert.True(t, strings.Contains(raw, `"error":"invalid_arguments"`), raw)
+}
+
+func TestExecuteMessageHistoryTool_DiscussionThreadScope(t *testing.T) {
+	b, _, _ := newIntegrationBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	enabled := true
+	b.config.AI.CreativeReplies.ContextOnlyCurrentTopic = &enabled
+	root, otherRoot := 100, 200
+	now := time.Now().UTC()
+	for _, message := range []database.MessageInfo{
+		{MessageID: 101, ChatID: -100, UserID: 7, Username: "alice", Text: "thread needle", ReplyToMessageID: &root, Timestamp: now},
+		{MessageID: 102, ChatID: -100, UserID: 7, Username: "alice", Text: "other needle", ReplyToMessageID: &otherRoot, Timestamp: now},
+	} {
+		require.NoError(t, b.db.StoreMessageInfo(&message))
+	}
+	scope := b.creativeMessageToolScope(101, -100, root)
+	for _, test := range []struct{ name, args string }{
+		{"find_messages_from_user", `{"user":"7","limit":10,"offset":0}`},
+		{"list_messages_in_current_topic", `{"limit":10,"offset":0}`},
+		{"find_messages_containing_text", `{"query":"needle","limit":10,"offset":0}`},
+		{"find_messages_in_chat_between_times", `{"start_time":"2020-01-01T00:00:00Z","end_time":"2100-01-01T00:00:00Z","limit":10,"offset":0}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output := decodeMessageToolOutput(t, b.executeMessageHistoryTool(test.name, test.args, scope))
+			require.Len(t, output.Messages, 1)
+			assert.Equal(t, 101, output.Messages[0].MessageID)
+			assert.Equal(t, "current_thread", output.Scope)
+			require.NotNil(t, output.ThreadID)
+			assert.Equal(t, root, *output.ThreadID)
+		})
+	}
+	enabled = false
+	scope = b.creativeMessageToolScope(101, -100, root)
+	output := decodeMessageToolOutput(t, b.executeMessageHistoryTool("find_messages_containing_text", `{"query":"needle","limit":10,"offset":0}`, scope))
+	assert.Len(t, output.Messages, 2)
+	assert.Equal(t, "current_chat", output.Scope)
 }

@@ -136,7 +136,8 @@ SSH:
 - **Visual configuration** of every setting, AI model, moderation rule and RSS feed.
 - **Diagnostics:** test external API connectivity, inspect rendered moderation prompts, check
   webhook status, view live logs, database stats and AI token/cost usage per service.
-- **Moderation from the browser:** mute, unmute, warn, browse messages (filter by chat/user, follow reply chains), view user profiles.
+- **Moderation from the browser:** mute, unmute, warn, view user profiles, and browse saved
+  messages. Filter by chat or user, search for a case-insensitive substring, and follow reply chains.
 - **Config & data transfer:** download/upload the config file, environment variables, or the
   SQLite database; migrate config from a file into the database and back.
 - **One-click restart.**

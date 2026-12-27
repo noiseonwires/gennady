@@ -260,6 +260,11 @@ empty to analyze everything; add an entry like `{chat: -100111, topic: 42}` to s
 Automatically delete messages, optionally restricted to specific topics. Useful for keeping an
 announcements or media topic clean.
 
+Each sweep considers all unpinned queued messages older than the current cutoff, including after
+you shorten retention. Retention above 40 hours logs a warning: Telegram only lets bots delete
+messages within 48 hours, and the cleanup interval or scheduler delays can push messages past
+that deadline. The setting is still accepted.
+
 ```yaml
 message_deletion:
   enabled: true
@@ -714,6 +719,11 @@ Manual warnings from Telegram or the Web UI use the stored moderation reason.
 in a sentence. If moderation blocked the original text through Content Security,
 both placeholders contain safety-analysis flags instead. A safety-filtered warning
 generation is retried once with those flags, without the original message.
+Safety flags also fill `{{moderation_verdict}}` when no decision/reason is available.
+They are passed as analysis metadata, not quoted as the user's message.
+Warning generation is instructed to explain the existing decision, not re-moderate
+or overturn it; without a reason, it should give a generic warning rather than
+invent a violation.
 
 **Actions:**
 
@@ -924,6 +934,11 @@ Both lists use the `(chat, topic)` shape from [Chats & topics](#chats--topics). 
 replies only in one topic, set `included_topics: [{chat: -100111, topic: 42}]`.
 Set `context_only_current_topic: true` to keep reply chains, recent/user history, adjacent
 messages, and message-history tools inside the topic that triggered the reply.
+In non-forum discussion groups this also confines context to the current reply thread,
+such as comments on one channel post. The thread is reconstructed from stored reply
+links; messages that cannot be connected to it are omitted. Set the option to `false`
+to allow chat-wide context. A standalone non-forum message with no identifiable
+thread continues to use the main chat area.
 
 Set `skip_rate_limit_for_admins: true` to let the configured super-admin and admins in
 any configured moderation or admin chat receive creative replies even when the chat-wide
@@ -1016,6 +1031,11 @@ API key.
 
 ## Daily summary
 
+The summary groups forum discussions by topic, using known names and falling back to IDs.
+Messages the bot knows were deleted are excluded from daily summaries and creative-reply
+history. Creative replies also receive moderation marks and any stored AI explanation for
+the messages still visible.
+
 ```yaml
 ai:
   daily_summary:
@@ -1056,6 +1076,58 @@ ai:
 **Link summaries** - fetch shared links and post a summary. Uses a multi-provider extraction
 fallback chain (Diffbot → ExtractorAPI → Cloudflare Browser Rendering → manual).
 
+Optionally enable `web_search_fallback_enabled` to send a failed URL (not the surrounding
+chat message) to a model marked `use_for_web_search`. It looks for the original or a matching
+repost and only posts a summary with a source. Domain and extension exclusions still apply.
+URLs are shared with your search provider; this is off by default.
+
+`url_rewrite_rules` is an ordered list of `regex => replacement` strings. The first enabled
+matching rule rewrites the fetch URL once, using Go regex captures such as `${1}`. A rule
+starting with `#` is disabled. Rules apply to external links (not Telegram's separate post
+extractor) and do not change the URL used in the summary or web-search fallback. The original
+link's exclusions still apply, and configured extraction cookies are not sent to the
+rewritten URL. If the rewritten URL fails, the bot extracts the original link instead, with
+cookies; if that also fails, the optional AI web-search fallback can still run.
+In the web UI or `AI_LINK_SUMMARIES_URL_REWRITE_RULES`, enter one rule per line.
+
+The bot ships with these preconfigured rules, all disabled. Database-backed configs get them on
+upgrade if the setting is absent. Remove the leading `#` to enable a rule. FxTwitter (an
+unofficial service) returns X post text, author, date, engagement counts, media URLs and quoted
+posts. YouTube oEmbed returns only the video title and channel, not its content or transcript.
+Enabled rules send matching links to those services.
+
+You can also point a rewrite rule at your own site-specific extractor. For example,
+run it in a separate Docker container, accept a post or article ID from a regex capture
+in an HTTP GET request, and return simple HTML with a `<title>` and the extracted text.
+The bot can read that HTML directly; custom JSON formats aren't parsed. Private and
+loopback addresses are blocked by default. To use a neighboring container, put both
+containers on the same Docker network and allow the extractor's exact HTTP(S) origin:
+
+```yaml
+ai:
+  link_summaries:
+    private_rewrite_origins: ["http://extractor:8080"]
+    url_rewrite_rules:
+      - '^https://example\.org/posts/([0-9]+)$ => http://extractor:8080/extract?id=${1}'
+```
+
+An origin is a scheme, host and optional port, with no trailing slash. Use
+`http://localhost:8080` if the service is reachable on the bot's own loopback interface.
+Only allow origins you trust to receive requests triggered by chat links. Keep the
+destination fixed and pass a validated ID rather than an arbitrary URL. All resolved
+addresses must be private or loopback. These requests go directly to the extractor,
+without a proxy, redirects, configured cookies or third-party extraction. Ordinary
+links and the original-URL fallback still use public-only extraction.
+
+```yaml
+ai:
+  link_summaries:
+    url_rewrite_rules:
+      - '# ^https://(www\.)?(x|twitter)\.com/([A-Za-z0-9_]+)/status/([0-9]+)([/?#].*)?$ => https://api.fxtwitter.com/${3}/status/${4}'
+      - '# ^https://youtu\.be/([A-Za-z0-9_-]{11})([?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${1}&format=json'
+      - '# ^https://(www\.|m\.)?youtube\.com/(watch\?v=|shorts/)([A-Za-z0-9_-]{11})([&?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${3}&format=json'
+```
+
 ```yaml
 ai:
   link_summaries:
@@ -1076,7 +1148,8 @@ ai:
     content_language: "en"
     max_extracted_content_length: 4096
     max_download_size_bytes: 1048576   # 1 MB
-    min_summary_length: 0        # discard summaries shorter than N chars (0 = off)
+    min_summary_length: 0        # try the next model if a summary is shorter than N chars (0 = off)
+    web_search_fallback_enabled: false
     prompt:
       system: "You summarize web pages briefly."
       user: |

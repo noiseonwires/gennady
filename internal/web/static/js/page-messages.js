@@ -9,8 +9,10 @@ function messagesPage() {
         offset: 0,
         limit: 50,
         loading: false,
+        _requestID: 0,
         chatFilter: '',   // chat_id as string ('' = all chats)
         userFilter: '',   // username or user id substring ('' = all users)
+        textFilter: '',
         get currentPage() { return Math.floor(this.offset / this.limit) + 1; },
         get totalPages() { return Math.ceil(this.total / this.limit) || 1; },
         get pageNumbers() { return paginationWindow(this.currentPage, this.totalPages); },
@@ -27,6 +29,7 @@ function messagesPage() {
                 this.offset = Math.max(0, parseInt(params.offset, 10) || 0);
                 this.chatFilter = params.chat || '';
                 this.userFilter = params.user || '';
+                this.textFilter = params.text || '';
                 this.fetch();
             });
         },
@@ -37,27 +40,35 @@ function messagesPage() {
             if (offset) p.offset = offset;
             if (this.chatFilter) p.chat = this.chatFilter;
             if (this.userFilter) p.user = this.userFilter.trim();
+            if (this.textFilter) p.text = this.textFilter;
             Alpine.store('app').setRoute(p);
         },
         async fetch() {
+            const requestID = ++this._requestID;
             this.loading = true;
             try {
                 let q = '/api/messages?limit=' + this.limit + '&offset=' + this.offset;
                 if (this.chatFilter) q += '&chat_id=' + encodeURIComponent(this.chatFilter);
                 if (this.userFilter) q += '&user=' + encodeURIComponent(this.userFilter.trim());
+                if (this.textFilter) q += '&text=' + encodeURIComponent(this.textFilter);
                 const d = await apiJSON(q);
+                if (requestID !== this._requestID) return;
                 this.messages = d.messages || [];
                 this.total = d.total || 0;
-            } catch (e) { console.error(e); }
-            this.loading = false;
+            } catch (e) {
+                console.error(e);
+            } finally {
+                if (requestID === this._requestID) this.loading = false;
+            }
         },
         applyFilters() {
             this._go(0);
         },
         clearFilters() {
-            if (!this.chatFilter && !this.userFilter) return;
+            if (!this.chatFilter && !this.userFilter && !this.textFilter) return;
             this.chatFilter = '';
             this.userFilter = '';
+            this.textFilter = '';
             this._go(0);
         },
         changePage(dir) {

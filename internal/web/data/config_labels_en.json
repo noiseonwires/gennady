@@ -65,7 +65,7 @@
   "message_deletion.included_topics": "Included Topics // (chat, topic) pairs where messages are eligible for auto-deletion. Empty = every moderation chat / any topic. Use 'Main only' to limit to the main area.",
   "message_deletion.excluded_topics": "Excluded Topics // (chat, topic) pairs that override Included Topics - messages here are never auto-deleted.",
   "message_deletion.excluded_user_ids": "Excluded User IDs // User IDs whose messages are never deleted",
-  "message_deletion.chat_deletion_retention_hours": "Retention Hours // Delete messages older than this many hours (default: 3)",
+  "message_deletion.chat_deletion_retention_hours": "Retention Hours // Delete messages older than this many hours (default: 3). Values over 40 hours log a warning: scheduler delays can push deletion past Telegram's 48-hour deadline.",
   "message_deletion.cleanup_interval_hours": "Cleanup Interval Hours // How often to run the deletion cleanup (default: 3)",
 
   "night_mode.enabled": "Enabled // Enable scheduled quiet hours: delete non-exempt new messages on arrival (without analyzing or storing them) and reply with a notice that self-deletes. Admins and reputation-qualified users are exempt.",
@@ -227,6 +227,9 @@
   "ai.link_summaries.max_extracted_content_length": "Max Extracted Content Length // Maximum characters to extract from links (default: 4096)",
   "ai.link_summaries.max_download_size_bytes": "Max Download Size (bytes) // Maximum page download size in bytes (default: 1048576 = 1 MB)",
   "ai.link_summaries.min_summary_length": "Min Summary Length // Discard AI summaries shorter than this many characters; the link is then treated as if extraction failed (0 = disabled)",
+  "ai.link_summaries.url_rewrite_rules": "URL Rewrite Rules // Enter one regex => replacement rule per line. The first enabled match wins; if the rewritten URL fails, the original link is used. Use ${1} for capture groups. Lines starting with # are disabled.",
+  "ai.link_summaries.private_rewrite_origins": "Private Rewrite Origins // Allow only trusted HTTP(S) origins for rewritten links, e.g. http://extractor:8080. No trailing slash. Empty keeps private and loopback targets blocked.",
+  "ai.link_summaries.web_search_fallback_enabled": "Web Search Fallback // After extraction fails, send the URL to a model marked 'Use for Web Search' to find the original or a repost. No verified result means no summary. URLs are shared with the provider. Default: off.",
 
   "ai.external_data.weather_latitude": "Weather Latitude // Latitude for weather data (default: 50.088 - Prague)",
   "ai.external_data.weather_longitude": "Weather Longitude // Longitude for weather data (default: 14.4208 - Prague)",

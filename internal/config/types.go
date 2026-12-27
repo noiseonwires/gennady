@@ -629,27 +629,42 @@ type MessageSummariesConfig struct {
 	Prompt              PromptPair    `yaml:"prompt"`
 }
 
+// LinkRewriteRules is an ordered list of regex URL rewrite rules. Rules
+// starting with "#" are disabled.
+type LinkRewriteRules []string
+
+// DefaultLinkRewriteRules are the preconfigured, disabled provider rewrites.
+// Remove the leading "#" to enable a rule.
+var DefaultLinkRewriteRules = LinkRewriteRules{
+	`# ^https://(www\.)?(x|twitter)\.com/([A-Za-z0-9_]+)/status/([0-9]+)([/?#].*)?$ => https://api.fxtwitter.com/${3}/status/${4}`,
+	`# ^https://youtu\.be/([A-Za-z0-9_-]{11})([?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${1}&format=json`,
+	`# ^https://(www\.|m\.)?youtube\.com/(watch\?v=|shorts/)([A-Za-z0-9_-]{11})([&?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${3}&format=json`,
+}
+
 // LinkSummariesConfig contains link summarization settings.
 type LinkSummariesConfig struct {
-	Enabled                   bool          `yaml:"enabled"`
-	UseFullModel              bool          `yaml:"use_full_model"`
-	LightModelThreshold       int           `yaml:"light_model_threshold"`
-	ExcludedDomains           []string      `yaml:"excluded_domains"`
-	ExcludedExtensions        []string      `yaml:"excluded_extensions"`
-	ExcludedUserIDs           []int64       `yaml:"excluded_user_ids"`
-	IncludedTopics            ChatTopicList `yaml:"included_topics"`
-	ExcludedTopics            ChatTopicList `yaml:"excluded_topics"`
-	ExtractorAPIKey           string        `yaml:"extractor_api_key" web:"sensitive"`
-	DiffbotAPIKey             string        `yaml:"diffbot_api_key" web:"sensitive"`
-	CloudflareAccountID       string        `yaml:"cloudflare_account_id"`
-	CloudflareAPIToken        string        `yaml:"cloudflare_api_token" web:"sensitive"`
-	Cookies                   string        `yaml:"cookies" web:"sensitive"`
-	UserAgent                 string        `yaml:"user_agent"`
-	ContentLanguage           string        `yaml:"content_language"`
-	MaxExtractedContentLength int           `yaml:"max_extracted_content_length"`
-	MaxDownloadSizeBytes      int           `yaml:"max_download_size_bytes"`
-	MinSummaryLength          int           `yaml:"min_summary_length"`
-	Prompt                    PromptPair    `yaml:"prompt"`
+	Enabled                   bool             `yaml:"enabled"`
+	UseFullModel              bool             `yaml:"use_full_model"`
+	LightModelThreshold       int              `yaml:"light_model_threshold"`
+	ExcludedDomains           []string         `yaml:"excluded_domains"`
+	ExcludedExtensions        []string         `yaml:"excluded_extensions"`
+	URLRewriteRules           LinkRewriteRules `yaml:"url_rewrite_rules"`
+	PrivateRewriteOrigins     []string         `yaml:"private_rewrite_origins"`
+	ExcludedUserIDs           []int64          `yaml:"excluded_user_ids"`
+	IncludedTopics            ChatTopicList    `yaml:"included_topics"`
+	ExcludedTopics            ChatTopicList    `yaml:"excluded_topics"`
+	ExtractorAPIKey           string           `yaml:"extractor_api_key" web:"sensitive"`
+	DiffbotAPIKey             string           `yaml:"diffbot_api_key" web:"sensitive"`
+	CloudflareAccountID       string           `yaml:"cloudflare_account_id"`
+	CloudflareAPIToken        string           `yaml:"cloudflare_api_token" web:"sensitive"`
+	Cookies                   string           `yaml:"cookies" web:"sensitive"`
+	UserAgent                 string           `yaml:"user_agent"`
+	ContentLanguage           string           `yaml:"content_language"`
+	MaxExtractedContentLength int              `yaml:"max_extracted_content_length"`
+	MaxDownloadSizeBytes      int              `yaml:"max_download_size_bytes"`
+	MinSummaryLength          int              `yaml:"min_summary_length"`
+	WebSearchFallbackEnabled  bool             `yaml:"web_search_fallback_enabled"`
+	Prompt                    PromptPair       `yaml:"prompt"`
 }
 
 // ExternalDataConfig contains external data source settings.

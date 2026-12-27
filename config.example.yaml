@@ -117,7 +117,7 @@ message_deletion:
   # Pairs that override included_topics - never auto-deleted.
   excluded_topics: []
   excluded_user_ids: []
-  chat_deletion_retention_hours: 3  # delete messages older than N hours
+  chat_deletion_retention_hours: 3  # sweep all queued messages older than N hours; over 40h logs a warning about Telegram's 48h deadline
   cleanup_interval_hours: 3         # run deletion routine every N hours
 
 # ─── Night Mode (quiet hours) ───────────────────────────────────────
@@ -512,6 +512,8 @@ ai:
     # {{reputation_score}}, {{reputation_grade}}, {{light_verdict}},
     # {{full_verdict}}, {{moderation_verdict}}, {{message}}.
     # {{moderation_verdict}} contains the decision/reason when available.
+    # Safety flags are the fallback reason when no model decision is available.
+    # Warning generation explains the existing decision, without re-moderating.
     # {{message}} is raw prompt content; {{user_message}} wraps it in a sentence.
     # Content-security flags replace blocked message text in both placeholders.
     warning_prompt:
@@ -655,6 +657,18 @@ ai:
     light_model_threshold: 8192     # switch to light model if text exceeds this length (0 = disabled)
     excluded_domains: ["t.me", "telegram.org"]
     excluded_extensions: [".pdf", ".doc*", ".xls*", ".ppt*", ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dmg", ".iso", ".mp3", ".mp4", ".avi", ".mkv", ".mov"]
+    # Ordered "regex => replacement" rules that rewrite the fetch URL only (first
+    # enabled match wins). Lines starting with "#" are disabled; remove "#" to
+    # enable. If the rewritten URL fails, the original link is extracted instead.
+    # FxTwitter (unofficial) returns X post text, author, stats and media URLs;
+    # YouTube oEmbed returns only the video title and channel.
+    url_rewrite_rules:
+      - '# ^https://(www\.)?(x|twitter)\.com/([A-Za-z0-9_]+)/status/([0-9]+)([/?#].*)?$ => https://api.fxtwitter.com/${3}/status/${4}'
+      - '# ^https://youtu\.be/([A-Za-z0-9_-]{11})([?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${1}&format=json'
+      - '# ^https://(www\.|m\.)?youtube\.com/(watch\?v=|shorts/)([A-Za-z0-9_-]{11})([&?#].*)?$ => https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F${3}&format=json'
+    # Trusted private/loopback rewrite destinations only, e.g. ["http://extractor:8080"].
+    # Match the scheme, host and port exactly. No trailing slash.
+    private_rewrite_origins: []
     excluded_user_ids: []
     # Where link summaries run. Empty = every moderation chat, any topic.
     included_topics: []
@@ -668,7 +682,8 @@ ai:
     content_language: "ru"
     max_extracted_content_length: 4096
     max_download_size_bytes: 1048576  # 1 MB
-    min_summary_length: 0             # discard AI summaries shorter than this many characters (0 = disabled), treat as extraction failure
+    min_summary_length: 0             # try the next model if a summary is shorter than this many characters (0 = disabled)
+    web_search_fallback_enabled: false # after extraction fails, send the URL to a model marked use_for_web_search
     prompt:
       system: "Ты - полезный помощник, который кратко излагает содержание веб-страниц, делая это на русском языке."
       user: |

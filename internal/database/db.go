@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"gennadium/internal/config"
+
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
 	_ "modernc.org/sqlite"
 )
@@ -23,7 +25,7 @@ const (
 	ProviderRemote = "remote"
 
 	remoteStartupSlowOperationThreshold = 500 * time.Millisecond
-	currentSchemaVersion                = 3
+	currentSchemaVersion                = 4
 )
 
 // UserActivityWindowDays is the number of days of per-user daily message-count
@@ -524,6 +526,7 @@ func (db *DB) upgradeSchema() error {
 			extra_info TEXT,
 			moderation_reason TEXT NOT NULL DEFAULT '',
 			rate_limit_exempt INTEGER NOT NULL DEFAULT 0,
+			is_deleted INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (message_id, chat_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS scheduled_events (
@@ -673,7 +676,23 @@ func (db *DB) upgradeSchema() error {
 	if err := db.runStartupPhase("checking legacy first-seen migration", db.migrateFirstSeenToUserProfiles); err != nil {
 		return err
 	}
+	if err := db.runStartupPhase("seeding default link rewrite rules", db.seedDefaultLinkRewriteRules); err != nil {
+		return err
+	}
 	return nil
+}
+
+// seedDefaultLinkRewriteRules adds the preconfigured, disabled link rewrite
+// rules to database-backed configs that predate the setting. Empty configs are
+// left alone so startup still seeds them from config.example.yaml.
+func (db *DB) seedDefaultLinkRewriteRules() error {
+	const key = "ai.link_summaries.url_rewrite_rules"
+	_, err := db.conn.Exec(`INSERT INTO config_values (key, value, updated_at)
+		SELECT ?, ?, CURRENT_TIMESTAMP
+		WHERE EXISTS (SELECT 1 FROM config_values)
+		AND NOT EXISTS (SELECT 1 FROM config_values WHERE key = ?)`,
+		key, strings.Join(config.DefaultLinkRewriteRules, "\n"), key)
+	return err
 }
 
 // migrateFirstSeenToUserProfiles folds the legacy user_chat_first_seen table
@@ -772,6 +791,7 @@ func (db *DB) ensureSchemaColumns() error {
 		{"message_info", "reactions", "ADD COLUMN reactions TEXT NOT NULL DEFAULT ''"},
 		{"message_info", "moderation_reason", "ADD COLUMN moderation_reason TEXT NOT NULL DEFAULT ''"},
 		{"message_info", "rate_limit_exempt", "ADD COLUMN rate_limit_exempt INTEGER NOT NULL DEFAULT 0"},
+		{"message_info", "is_deleted", "ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"},
 		{"user_profiles", "tg_profile_analysis", "ADD COLUMN tg_profile_analysis TEXT NOT NULL DEFAULT ''"},
 		{"user_profiles", "first_seen_at", "ADD COLUMN first_seen_at DATETIME NOT NULL DEFAULT ''"},
 		{"reputation_events", "severity", "ADD COLUMN severity INTEGER NOT NULL DEFAULT 0"},
@@ -846,6 +866,7 @@ func (db *DB) createIndexes() error {
 		`CREATE INDEX IF NOT EXISTS idx_message_info_timestamp ON message_info (timestamp)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_info_chat_timestamp ON message_info (chat_id, timestamp DESC, message_id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_info_chat_topic_timestamp ON message_info (chat_id, message_thread_id, timestamp DESC, message_id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_message_info_chat_reply ON message_info (chat_id, reply_to_message_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_info_media_group ON message_info (chat_id, media_group_id)`,
 
 		// Indexes for reputation events
@@ -856,6 +877,7 @@ func (db *DB) createIndexes() error {
 		`CREATE INDEX IF NOT EXISTS idx_actions_user_lookup ON actions (user_id, chat_id, action_type)`,
 		`CREATE INDEX IF NOT EXISTS idx_actions_timestamp ON actions (timestamp)`,
 		`CREATE INDEX IF NOT EXISTS idx_actions_chat ON actions (chat_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_actions_message_type ON actions (chat_id, message_id, action_type)`,
 
 		// Indexes for scheduled_events table
 		`CREATE INDEX IF NOT EXISTS idx_scheduled_events_last_fired ON scheduled_events (last_fired_at)`,

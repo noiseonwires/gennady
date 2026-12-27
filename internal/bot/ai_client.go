@@ -672,7 +672,11 @@ func (b *Bot) generateWarningNotification(userDisplayName, userMessage, muteInfo
 	}
 	userMessagePart := ""
 	if userMessage != "" {
-		userMessagePart = i18n.Tf("ai.warn_user_message", userMessage)
+		if verdicts.ContentFilterDetails != "" {
+			userMessagePart = "\n" + userMessage
+		} else {
+			userMessagePart = i18n.Tf("ai.warn_user_message", userMessage)
+		}
 	}
 
 	reputationGrade, reputationScore := b.reputationPromptValues(userID, chatID)
@@ -684,6 +688,9 @@ func (b *Bot) generateWarningNotification(userDisplayName, userMessage, muteInfo
 		if decision == "" {
 			decision = verdicts.Light
 		}
+	}
+	if decision == "" {
+		decision = verdicts.ContentFilterDetails
 	}
 	replacements := map[string]string{
 		"username":           userDisplayName,
@@ -701,6 +708,10 @@ func (b *Bot) generateWarningNotification(userDisplayName, userMessage, muteInfo
 		"moderation_verdict": decision,
 	}
 	systemPrompt := applyReplacements(b.config.AI.ContentModeration.WarningPrompt.System, replacements)
+	systemPrompt += "\n\nThis task is to write a notification for a warning that has already been decided, not to moderate the message again. " +
+		"Use the supplied moderation decision as the reason; do not overturn it or say that no warning is warranted. " +
+		"If no reason is supplied, write a generic warning without inventing a violation. " +
+		"Content-safety flags are analysis metadata, not the user's message. Only filtered categories indicate a safety-filter violation; safe or unfiltered categories do not."
 	prompt := applyReplacements(b.config.AI.ContentModeration.WarningPrompt.User, replacements)
 
 	var warning string
